@@ -17,27 +17,33 @@
 
 package org.apache.kyuubi.server.grpc
 
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.{ConcurrentHashMap, ExecutorService, RejectedExecutionException, ScheduledExecutorService, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import scala.collection.JavaConverters._
+import scala.concurrent.duration.Duration
 import scala.util.control.NonFatal
 
 import io.grpc.ManagedChannel
 import io.grpc.ManagedChannelBuilder
 
 import org.apache.kyuubi.{KyuubiException, Logging}
-import org.apache.kyuubi.config.KyuubiConf.{ENGINE_PROFILE, ENGINE_SECURITY_ENABLED, FRONTEND_PROTOCOLS, FrontendProtocols, SESSION_CLOSE_ON_DISCONNECT}
+import org.apache.kyuubi.config.KyuubiConf.{CREDENTIALS_CHECK_INTERVAL, CREDENTIALS_PUSH_POOL_SIZE, CREDENTIALS_RENEWAL_INTERVAL, ENGINE_PROFILE, ENGINE_SECURITY_ENABLED, FRONTEND_PROTOCOLS, FrontendProtocols, SESSION_CLOSE_ON_DISCONNECT}
 import org.apache.kyuubi.engine.ShareLevel
 import org.apache.kyuubi.engine.ShareLevel.ShareLevel
 import org.apache.kyuubi.ha.HighAvailabilityConf.HA_ENGINE_REF_ID
 import org.apache.kyuubi.service.BackendService
-import org.apache.kyuubi.session.{KyuubiSessionImpl, SessionHandle}
+import org.apache.kyuubi.session.{KyuubiSessionImpl, KyuubiSessionManager, SessionHandle}
 import org.apache.kyuubi.shaded.hive.service.rpc.thrift.TProtocolVersion
 import org.apache.kyuubi.shaded.spark.connect.proto.SparkConnectServiceGrpc
+import org.apache.kyuubi.util.ThreadUtils
 
 class SparkConnectSessionManager(
     backendService: BackendService,
     shareLevel: ShareLevel = ShareLevel.USER) extends Logging {
+
+  // Bounds the retry loop for repeated open races against sessions that go stale.
+  final private val MaxResolveAttempts = 3
 
   protected def buildChannel(connectUrl: String): ManagedChannel = {
     if (backendService.sessionManager.getConf.get(ENGINE_SECURITY_ENABLED)) {
@@ -56,67 +62,268 @@ class SparkConnectSessionManager(
     }
   }
 
-  case class ConnectSession(
-      kyuubiHandle: SessionHandle,
-      channel: ManagedChannel,
-      stub: SparkConnectServiceGrpc.SparkConnectServiceStub)
-
   private val sessions = new ConcurrentHashMap[String, ConnectSession]()
 
-  def getOrOpen(
-      sessionId: String,
-      username: String): ConnectSession = {
-    Option(sessions.get(sessionId)).getOrElse {
-      val handle = backendService.openSession(
-        TProtocolVersion.HIVE_CLI_SERVICE_PROTOCOL_V10,
-        username,
-        "",
-        "",
-        Map(FRONTEND_PROTOCOLS.key -> FrontendProtocols.SPARK_CONNECT.toString) ++
-          (if (shareLevel == ShareLevel.CONNECTION) Map(
-             HA_ENGINE_REF_ID.key -> sessionId,
-             SESSION_CLOSE_ON_DISCONNECT.key -> "false")
-           else Map.empty) ++
-          // Client-selected engine profile, e.g. sc://host:port/;kyuubi.engine.profile=spark42,
-          // forwarded from the kyuubi.engine.profile gRPC header by SparkConnectAuthInterceptor.
-          Option(SparkConnectAuthInterceptor.ENGINE_PROFILE_KEY.get())
-            .map(ENGINE_PROFILE.key -> _).toMap)
-      try {
-        val kyuubiSession = backendService.sessionManager.getSession(handle) match {
-          case s: KyuubiSessionImpl => s
-          case other => throw new KyuubiException(
-              s"Unexpected session type for Connect session $sessionId: ${other.getClass.getName}")
+  // Written under the manager monitor in start()/stop(), read elsewhere without locking.
+  @volatile private var credentialsPushPool: Option[ExecutorService] = None
+  @volatile private var credentialsChecker: Option[ScheduledExecutorService] = None
+  @volatile private var credentialsActivityWindow: Long = 0L
+  @volatile private var checkerCadence: Long = 0L
+
+  private def isStale(session: ConnectSession): Boolean = session.kyuubiSession.isClosed
+
+  private def shutdownQuietly(session: ConnectSession, connectSessionId: String): Unit = {
+    try {
+      session.channel.shutdownNow()
+    } catch {
+      case NonFatal(e) => warn(s"Error shutting down channel for session $connectSessionId", e)
+    }
+  }
+
+  /**
+   * Marks the Connect session as active and pushes fresh credentials to the engine, which
+   * keeps the backend session open under Connect traffic. The push runs off the gRPC thread.
+   */
+  private def touch(session: ConnectSession): Unit = {
+    session.lastActivityTime = System.currentTimeMillis()
+    val kyuubiSession = session.kyuubiSession
+    if (!kyuubiSession.isClosed) {
+      kyuubiSession.touchAccess()
+      scheduleCredentialsPush(session)
+    }
+  }
+
+  /** Enqueues the push unless one is already queued or running, one task per session. */
+  private def scheduleCredentialsPush(session: ConnectSession): Unit = {
+    credentialsPushPool.foreach { pool =>
+      if (session.pushInFlight.compareAndSet(false, true)) {
+        try {
+          pool.execute(() => pushCredentials(session))
+        } catch {
+          case _: RejectedExecutionException =>
+            session.pushInFlight.set(false)
+          case NonFatal(e) =>
+            session.pushInFlight.set(false)
+            warn(s"Error scheduling credentials push for session ${session.connectSessionId}", e)
         }
-        kyuubiSession.waitForEngineLaunched()
-        val connectUrl = kyuubiSession.engineConnectUrl.getOrElse(
-          throw new KyuubiException(
-            s"Engine for Connect session $sessionId did not register a Connect URL"))
-        val channel = buildChannel(connectUrl)
-        val session = ConnectSession(handle, channel, SparkConnectServiceGrpc.newStub(channel))
-        val existing = sessions.putIfAbsent(sessionId, session)
-        if (existing != null) {
-          channel.shutdownNow()
-          backendService.closeSession(handle)
-          existing
-        } else session
-      } catch {
-        case NonFatal(e) =>
-          backendService.closeSession(handle)
-          throw e
       }
     }
   }
 
-  def get(sessionId: String): Option[ConnectSession] = Option(sessions.get(sessionId))
+  /** Sends the credentials through the Hadoop epoch gate, the only Hadoop-specific step. */
+  private[grpc] def sendCredentials(session: ConnectSession): Unit = {
+    val kyuubiSession = session.kyuubiSession
+    backendService.sessionManager match {
+      case sessionManager: KyuubiSessionManager =>
+        if (!kyuubiSession.isClosed && kyuubiSession.client != null) {
+          sessionManager.credentialsManager.sendCredentialsIfNeeded(
+            session.kyuubiHandle.identifier.toString,
+            kyuubiSession.engine.appUser,
+            kyuubiSession.client.sendCredentials)
+        }
+      case other =>
+        debug(s"Credentials push skipped for session ${session.connectSessionId}: " +
+          s"unexpected session manager ${other.getClass.getName}")
+    }
+  }
+
+  private[grpc] def pushCredentials(session: ConnectSession): Unit = {
+    try {
+      sendCredentials(session)
+    } catch {
+      case NonFatal(e) =>
+        warn(s"Error sending credentials to session ${session.connectSessionId}", e)
+    } finally {
+      // A push racing with close can re-add the epoch entry, so drop it again.
+      try {
+        backendService.sessionManager match {
+          case sessionManager: KyuubiSessionManager =>
+            if (session.kyuubiSession.isClosed) {
+              sessionManager.credentialsManager
+                .removeSessionCredentialsEpoch(session.kyuubiHandle.identifier.toString)
+            }
+          case _ =>
+        }
+      } finally {
+        session.pushInFlight.set(false)
+      }
+    }
+  }
+
+  /** Pushes fresh credentials to Connect sessions that are still in active use. */
+  private[grpc] def checkActiveSessions(): Unit = {
+    val now = System.currentTimeMillis()
+    sessions.asScala.foreach { case (connectSessionId, session) =>
+      val kyuubiSession = session.kyuubiSession
+      if (kyuubiSession.isClosed) {
+        // The backend session was closed by the timeout checker, drop the stale entry.
+        if (sessions.remove(connectSessionId, session)) {
+          shutdownQuietly(session, connectSessionId)
+        }
+      } else {
+        if (session.streamCount.get() > 0 ||
+          now - session.lastActivityTime <= credentialsActivityWindow) {
+          scheduleCredentialsPush(session)
+        }
+      }
+    }
+  }
+
+  /** Starts the credential-push pool and the checker (no-op for non-server managers). */
+  def start(): Unit = synchronized {
+    if (credentialsPushPool.isDefined) {
+      return
+    }
+    backendService.sessionManager match {
+      case sessionManager: KyuubiSessionManager =>
+        val conf = sessionManager.getConf
+        credentialsActivityWindow = conf.get(CREDENTIALS_RENEWAL_INTERVAL)
+        // Cap the cadence at the renewal interval, floor it at 1s (no >0 validator).
+        val cadence = math.max(
+          1000L,
+          math.min(conf.get(CREDENTIALS_CHECK_INTERVAL), credentialsActivityWindow))
+        checkerCadence = cadence
+        val poolSize = conf.get(CREDENTIALS_PUSH_POOL_SIZE)
+        val pool = ThreadUtils.newDaemonFixedThreadPool(poolSize, "connect-credentials-push")
+        credentialsPushPool = Some(pool)
+        val checker = ThreadUtils.newDaemonSingleThreadScheduledExecutor(
+          "spark-connect-credentials-checker")
+        credentialsChecker = Some(checker)
+        ThreadUtils.scheduleTolerableRunnableWithFixedDelay(
+          checker,
+          new Runnable {
+            override def run(): Unit = checkActiveSessions()
+          },
+          cadence,
+          cadence,
+          TimeUnit.MILLISECONDS)
+        info(s"Spark Connect session manager started: credential pushes every $cadence ms, " +
+          s"active window ${credentialsActivityWindow} ms, pool size $poolSize")
+      case other =>
+        warn(s"Connect credential pushes are disabled: unexpected session manager " +
+          s"${other.getClass.getName}")
+    }
+  }
+
+  def stop(): Unit = synchronized {
+    // Stop the checker first so its ticks cannot land in the shutting-down push pool.
+    credentialsChecker.foreach { checker =>
+      ThreadUtils.shutdown(checker, Duration(3, TimeUnit.SECONDS))
+    }
+    credentialsChecker = None
+    credentialsPushPool.foreach { pool =>
+      ThreadUtils.shutdown(pool, Duration(3, TimeUnit.SECONDS))
+    }
+    credentialsPushPool = None
+  }
+
+  def getOrOpen(
+      sessionId: String,
+      username: String): ConnectSession = {
+    var attempts = 0
+    var resolved: Option[ConnectSession] = None
+    while (resolved.isEmpty) {
+      attempts += 1
+      val cached = Option(sessions.get(sessionId))
+      cached.filterNot(isStale) match {
+        case Some(session) =>
+          resolved = Some(session)
+        case None =>
+          // The cache missed or the backend session was closed, drop the stale entry.
+          cached.foreach { staleSession =>
+            if (sessions.remove(sessionId, staleSession)) {
+              shutdownQuietly(staleSession, sessionId)
+            }
+          }
+          resolved = openConnectSession(sessionId, username)
+          if (resolved.isEmpty && attempts >= MaxResolveAttempts) {
+            throw new KyuubiException(
+              s"Concurrent reopen races kept resolving a stale Connect session $sessionId")
+          }
+      }
+    }
+    val session = resolved.get
+    touch(session)
+    session
+  }
+
+  private def openConnectSession(sessionId: String, username: String): Option[ConnectSession] = {
+    val handle = backendService.openSession(
+      TProtocolVersion.HIVE_CLI_SERVICE_PROTOCOL_V10,
+      username,
+      "",
+      "",
+      Map(FRONTEND_PROTOCOLS.key -> FrontendProtocols.SPARK_CONNECT.toString) ++
+        (if (shareLevel == ShareLevel.CONNECTION) Map(
+           HA_ENGINE_REF_ID.key -> sessionId,
+           SESSION_CLOSE_ON_DISCONNECT.key -> "false")
+         else Map.empty) ++
+        // Client-selected engine profile, e.g. sc://host:port/;kyuubi.engine.profile=spark42,
+        // forwarded from the kyuubi.engine.profile gRPC header by SparkConnectAuthInterceptor.
+        Option(SparkConnectAuthInterceptor.ENGINE_PROFILE_KEY.get())
+          .map(ENGINE_PROFILE.key -> _).toMap)
+    try {
+      val kyuubiSession = backendService.sessionManager.getSession(handle) match {
+        case s: KyuubiSessionImpl => s
+        case other => throw new KyuubiException(
+            s"Unexpected session type for Connect session $sessionId: " +
+              Option(other).map(o => o.getClass.getName).getOrElse("null"))
+      }
+      kyuubiSession.waitForEngineLaunched()
+      // Drop the launch operation so opHandleSet empties and a Connect-only session can go
+      // idle. Connect clients never poll the handle, unlike Thrift and JDBC OpenSession.
+      try {
+        Option(kyuubiSession.launchEngineOp).foreach { op =>
+          kyuubiSession.closeOperation(op.getHandle)
+        }
+      } catch {
+        case NonFatal(e) =>
+          warn(s"Error releasing launch engine operation for session $handle", e)
+      }
+      val connectUrl = kyuubiSession.engineConnectUrl.getOrElse(
+        throw new KyuubiException(
+          s"Engine for Connect session $sessionId did not register a Connect URL"))
+      val channel = buildChannel(connectUrl)
+      val session = ConnectSession(
+        sessionId,
+        handle,
+        kyuubiSession,
+        channel,
+        SparkConnectServiceGrpc.newStub(channel))
+      val existing = sessions.putIfAbsent(sessionId, session)
+      if (existing == null) {
+        Some(session)
+      } else {
+        // A concurrent RPC won the race. Guard the cleanup, a failure here would close the
+        // winning session again. Keep the winner unless it is stale.
+        try {
+          channel.shutdownNow()
+        } catch {
+          case NonFatal(e) =>
+            warn(s"Error shutting down losing channel for session $sessionId", e)
+        }
+        try {
+          backendService.closeSession(handle)
+        } catch {
+          case NonFatal(e) =>
+            warn(s"Error closing losing backend session $handle for Connect session $sessionId", e)
+        }
+        if (isStale(existing)) None else Some(existing)
+      }
+    } catch {
+      case NonFatal(e) =>
+        backendService.closeSession(handle)
+        throw e
+    }
+  }
+
+  def get(sessionId: String): Option[ConnectSession] =
+    Option(sessions.get(sessionId)).filterNot(isStale)
 
   // Client-initiated disconnect: sends Thrift CloseSession so the engine stops immediately.
   def release(sessionId: String, closeKyuubiSession: Boolean = true): Unit = {
     Option(sessions.remove(sessionId)).foreach { s =>
-      try {
-        s.channel.shutdownNow()
-      } catch {
-        case NonFatal(e) => warn(s"Error shutting down channel for session $sessionId: $e")
-      }
+      shutdownQuietly(s, sessionId)
       if (closeKyuubiSession) {
         try {
           backendService.closeSession(s.kyuubiHandle)
@@ -133,11 +340,7 @@ class SparkConnectSessionManager(
   def closeAll(): Unit = {
     sessions.keys().asScala.toSeq.foreach { sessionId =>
       Option(sessions.remove(sessionId)).foreach { s =>
-        try {
-          s.channel.shutdownNow()
-        } catch {
-          case NonFatal(e) => warn(s"Error shutting down channel for session $sessionId: $e")
-        }
+        shutdownQuietly(s, sessionId)
         if (shareLevel != ShareLevel.CONNECTION) {
           try {
             backendService.closeSession(s.kyuubiHandle)
@@ -149,4 +352,22 @@ class SparkConnectSessionManager(
       }
     }
   }
+}
+
+/**
+ * A cached Spark Connect session: the backend [[KyuubiSessionImpl]] opened once per Spark
+ * Connect `session_id` plus the channel and stub to the engine's Connect service.
+ */
+case class ConnectSession(
+    connectSessionId: String,
+    kyuubiHandle: SessionHandle,
+    kyuubiSession: KyuubiSessionImpl,
+    channel: ManagedChannel,
+    stub: SparkConnectServiceGrpc.SparkConnectServiceStub) {
+
+  @volatile var lastActivityTime: Long = System.currentTimeMillis()
+
+  val streamCount: AtomicInteger = new AtomicInteger()
+
+  val pushInFlight: AtomicBoolean = new AtomicBoolean()
 }

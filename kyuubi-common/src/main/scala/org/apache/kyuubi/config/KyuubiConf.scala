@@ -426,6 +426,15 @@ object KyuubiConf {
       .checkValue(_ >= Duration.ofSeconds(3).toMillis, "Minimum 3 seconds")
       .createWithDefault(Duration.ofHours(6).toMillis)
 
+  val CREDENTIALS_PUSH_POOL_SIZE: ConfigEntry[Int] =
+    buildConf("kyuubi.credentials.push.pool.size")
+      .serverOnly
+      .doc("Number of threads in the credential push pool for Spark Connect sessions")
+      .version("1.11.1")
+      .intConf
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefault(4)
+
   val CREDENTIALS_HADOOP_FS_ENABLED: ConfigEntry[Boolean] =
     buildConf("kyuubi.credentials.hadoopfs.enabled")
       .doc("Whether to renew Hadoop filesystem delegation tokens")

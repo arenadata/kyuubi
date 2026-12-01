@@ -93,16 +93,17 @@ You can configure the Kyuubi properties in `$KYUUBI_HOME/conf/kyuubi-defaults.co
 
 ### Credentials
 
-|                  Key                   | Default |                                                                   Meaning                                                                    |   Type   | Since |
-|----------------------------------------|---------|----------------------------------------------------------------------------------------------------------------------------------------------|----------|-------|
-| kyuubi.credentials.check.interval      | PT5M    | The interval to check the expiration of cached <user, CredentialsRef> pairs.                                                                 | duration | 1.6.0 |
-| kyuubi.credentials.hadoopfs.enabled    | true    | Whether to renew Hadoop filesystem delegation tokens                                                                                         | boolean  | 1.4.0 |
-| kyuubi.credentials.hadoopfs.uris                || Extra Hadoop filesystem URIs for which to request delegation tokens. The filesystem that hosts fs.defaultFS does not need to be listed here. | seq      | 1.4.0 |
-| kyuubi.credentials.hive.enabled        | true    | Whether to renew Hive metastore delegation token                                                                                             | boolean  | 1.4.0 |
-| kyuubi.credentials.idle.timeout        | PT6H    | The inactive users' credentials will be expired after a configured timeout                                                                   | duration | 1.6.0 |
-| kyuubi.credentials.renewal.interval    | PT1H    | How often Kyuubi renews one user's delegation tokens                                                                                         | duration | 1.4.0 |
-| kyuubi.credentials.renewal.retry.wait  | PT1M    | How long to wait before retrying to fetch new credentials after a failure.                                                                   | duration | 1.4.0 |
-| kyuubi.credentials.update.wait.timeout | PT1M    | How long to wait until the credentials are ready.                                                                                            | duration | 1.5.0 |
+|                  Key                   | Default |                                                                   Meaning                                                                    |   Type   | Since  |
+|----------------------------------------|---------|----------------------------------------------------------------------------------------------------------------------------------------------|----------|--------|
+| kyuubi.credentials.check.interval      | PT5M    | The interval to check the expiration of cached <user, CredentialsRef> pairs.                                                                 | duration | 1.6.0  |
+| kyuubi.credentials.hadoopfs.enabled    | true    | Whether to renew Hadoop filesystem delegation tokens                                                                                         | boolean  | 1.4.0  |
+| kyuubi.credentials.hadoopfs.uris                || Extra Hadoop filesystem URIs for which to request delegation tokens. The filesystem that hosts fs.defaultFS does not need to be listed here. | seq      | 1.4.0  |
+| kyuubi.credentials.hive.enabled        | true    | Whether to renew Hive metastore delegation token                                                                                             | boolean  | 1.4.0  |
+| kyuubi.credentials.idle.timeout        | PT6H    | The inactive users' credentials will be expired after a configured timeout                                                                   | duration | 1.6.0  |
+| kyuubi.credentials.push.pool.size      | 4       | Number of threads in the credential push pool for Spark Connect sessions                                                                     | int      | 1.11.1 |
+| kyuubi.credentials.renewal.interval    | PT1H    | How often Kyuubi renews one user's delegation tokens                                                                                         | duration | 1.4.0  |
+| kyuubi.credentials.renewal.retry.wait  | PT1M    | How long to wait before retrying to fetch new credentials after a failure.                                                                   | duration | 1.4.0  |
+| kyuubi.credentials.update.wait.timeout | PT1M    | How long to wait until the credentials are ready.                                                                                            | duration | 1.5.0  |
 
 ### Ctl
 
