@@ -71,8 +71,7 @@ class SparkTBinaryFrontendService(
       }
 
       val sessionHandle = getSessionHandle(req, resp)
-      // connectUrl must be read after getSessionHandle
-      // SparkConnect starts lazily on first session
+      // The Connect server binds before the frontends start serving, so the URL is set.
       val respConfiguration = (Map(
         KYUUBI_ENGINE_ID -> KyuubiSparkUtil.engineId,
         KYUUBI_ENGINE_NAME -> KyuubiSparkUtil.engineName,
