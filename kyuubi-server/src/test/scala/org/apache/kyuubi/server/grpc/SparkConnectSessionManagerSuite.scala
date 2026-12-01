@@ -20,13 +20,15 @@ package org.apache.kyuubi.server.grpc
 import io.grpc.{Context, ManagedChannel}
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.{any, eq => meq}
-import org.mockito.Mockito.{doNothing, doThrow, times, verify, verifyNoInteractions, when}
+import org.mockito.Mockito.{atLeastOnce, doNothing, doThrow, never, times, verify, verifyNoInteractions, when}
 import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.kyuubi.{KyuubiException, KyuubiFunSuite}
 import org.apache.kyuubi.client.KyuubiSyncThriftClient
 import org.apache.kyuubi.config.KyuubiConf
+import org.apache.kyuubi.config.KyuubiConf.ENGINE_KEEPALIVE_ENABLED
 import org.apache.kyuubi.config.KyuubiConf.ENGINE_PROFILE
+import org.apache.kyuubi.config.KyuubiConf.SESSION_IDLE_TIMEOUT
 import org.apache.kyuubi.credentials.HadoopCredentialsManager
 import org.apache.kyuubi.engine.EngineRef
 import org.apache.kyuubi.service.BackendService
@@ -343,6 +345,107 @@ class SparkConnectSessionManagerSuite extends KyuubiFunSuite with MockitoSugar {
     // the stale entry is gone: the next request opens a fresh backend session
     manager.getOrOpen("s1", "john")
     verify(backendService, times(2)).openSession(any(), any(), any(), any(), any())
+  }
+
+  test("engineKeepAlive: pings the engine session and skips closed ones") {
+    val backendService = mock[BackendService]
+    val manager = makeManager(backendService, mock[ManagedChannel])
+    val handle = SessionHandle(java.util.UUID.randomUUID())
+    val sessionMgr = mock[SessionManager]
+    val kyuubiSession = mock[KyuubiSessionImpl]
+    val client = mock[KyuubiSyncThriftClient]
+    when(backendService.openSession(any(), any(), any(), any(), any())).thenReturn(handle)
+    when(backendService.sessionManager).thenReturn(sessionMgr)
+    when(sessionMgr.getSession(handle)).thenReturn(kyuubiSession)
+    when(kyuubiSession.engineConnectUrl).thenReturn(Some("localhost:1"))
+    when(kyuubiSession.client).thenReturn(client)
+
+    val session = manager.getOrOpen("s1", "john")
+    manager.engineKeepAlive(session)
+    verify(client).getInfo(any())
+
+    when(kyuubiSession.isClosed).thenReturn(true)
+    manager.engineKeepAlive(session)
+    verify(client, times(1)).getInfo(any())
+  }
+
+  test("engineKeepAlivePeriod follows the session conf override of the idle timeout") {
+    val backendService = mock[BackendService]
+    val manager = makeManager(backendService, mock[ManagedChannel])
+    val handle = SessionHandle(java.util.UUID.randomUUID())
+    val sessionMgr = mock[SessionManager]
+    val kyuubiSession = mock[KyuubiSessionImpl]
+    when(backendService.openSession(any(), any(), any(), any(), any())).thenReturn(handle)
+    when(backendService.sessionManager).thenReturn(sessionMgr)
+    when(sessionMgr.getSession(handle)).thenReturn(kyuubiSession)
+    when(kyuubiSession.engineConnectUrl).thenReturn(Some("localhost:1"))
+    when(kyuubiSession.sessionConf).thenReturn(
+      KyuubiConf(loadSysDefault = false).set(SESSION_IDLE_TIMEOUT, 300000L))
+
+    val session = manager.getOrOpen("s1", "john")
+    // half of the 5 minute override, while the server level 6 hour default would give
+    // a period of 3 hours and never ping a session the engine closes after 5 minutes
+    assert(manager.engineKeepAlivePeriod(session) === 150000L)
+  }
+
+  test("checkActiveSessions: pings sessions through the pool, throttled by the keep alive period") {
+    val backendService = mock[BackendService]
+    val kyuubiSessionManager = mock[KyuubiSessionManager]
+    val client = mock[KyuubiSyncThriftClient]
+    when(backendService.sessionManager).thenReturn(kyuubiSessionManager)
+    when(kyuubiSessionManager.getConf).thenReturn(KyuubiConf(loadSysDefault = false))
+    val manager = makeManager(backendService, mock[ManagedChannel])
+    val handle = SessionHandle(java.util.UUID.randomUUID())
+    val kyuubiSession = mock[KyuubiSessionImpl]
+    when(backendService.openSession(any(), any(), any(), any(), any())).thenReturn(handle)
+    when(kyuubiSessionManager.getSession(handle)).thenReturn(kyuubiSession)
+    when(kyuubiSession.engineConnectUrl).thenReturn(Some("localhost:1"))
+    // The ping period follows the session conf override of the idle timeout, which the
+    // engine honors, not the server level conf default of 6 hours.
+    when(kyuubiSession.sessionConf).thenReturn(
+      KyuubiConf(loadSysDefault = false).set(SESSION_IDLE_TIMEOUT, 300000L))
+    when(kyuubiSession.client).thenReturn(client)
+
+    manager.start()
+    try {
+      val session = manager.getOrOpen("s1", "john")
+      session.lastEngineKeepAliveTime = 0L
+      manager.checkActiveSessions()
+      eventually {
+        verify(client, atLeastOnce()).getInfo(any())
+      }
+      manager.checkActiveSessions()
+      verify(client, times(1)).getInfo(any())
+    } finally {
+      manager.stop()
+    }
+  }
+
+  test("checkActiveSessions: engine keep alive can be disabled") {
+    val backendService = mock[BackendService]
+    val kyuubiSessionManager = mock[KyuubiSessionManager]
+    val client = mock[KyuubiSyncThriftClient]
+    when(backendService.sessionManager).thenReturn(kyuubiSessionManager)
+    when(kyuubiSessionManager.getConf).thenReturn(
+      KyuubiConf(loadSysDefault = false).set(ENGINE_KEEPALIVE_ENABLED, false))
+    val manager = makeManager(backendService, mock[ManagedChannel])
+    val handle = SessionHandle(java.util.UUID.randomUUID())
+    val kyuubiSession = mock[KyuubiSessionImpl]
+    when(backendService.openSession(any(), any(), any(), any(), any())).thenReturn(handle)
+    when(kyuubiSessionManager.getSession(handle)).thenReturn(kyuubiSession)
+    when(kyuubiSession.engineConnectUrl).thenReturn(Some("localhost:1"))
+    when(kyuubiSession.client).thenReturn(client)
+
+    manager.start()
+    try {
+      val session = manager.getOrOpen("s1", "john")
+      session.lastEngineKeepAliveTime = 0L
+      manager.checkActiveSessions()
+
+      verify(client, never()).getInfo(any())
+    } finally {
+      manager.stop()
+    }
   }
 
   test("start/stop: tolerated for a non-Kyuubi session manager") {

@@ -1961,6 +1961,18 @@ object KyuubiConf {
       .booleanConf
       .createWithDefault(false)
 
+  val ENGINE_KEEPALIVE_ENABLED: ConfigEntry[Boolean] =
+    buildConf("kyuubi.session.engine.keepalive.enabled")
+      .serverOnly
+      .doc("Whether the Spark Connect session manager pings the engine session through its " +
+        "Thrift client, so it survives its own idle timeout under Connect traffic. Disabling " +
+        "this makes an active Connect session lose its engine session after " +
+        "kyuubi.session.idle.timeout, and the engine itself stops once " +
+        "kyuubi.session.engine.idle.timeout expires with no sessions left.")
+      .version("1.11.1")
+      .booleanConf
+      .createWithDefault(true)
+
   val ENGINE_ALIVE_PROBE_INTERVAL: ConfigEntry[Long] =
     buildConf("kyuubi.session.engine.alive.probe.interval")
       .doc("The interval for engine alive probe.")

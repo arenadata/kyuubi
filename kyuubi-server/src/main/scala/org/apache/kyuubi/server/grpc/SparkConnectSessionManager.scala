@@ -28,13 +28,13 @@ import io.grpc.ManagedChannel
 import io.grpc.ManagedChannelBuilder
 
 import org.apache.kyuubi.{KyuubiException, Logging}
-import org.apache.kyuubi.config.KyuubiConf.{CREDENTIALS_CHECK_INTERVAL, CREDENTIALS_PUSH_POOL_SIZE, CREDENTIALS_RENEWAL_INTERVAL, ENGINE_PROFILE, ENGINE_SECURITY_ENABLED, FRONTEND_PROTOCOLS, FrontendProtocols, SESSION_CLOSE_ON_DISCONNECT}
+import org.apache.kyuubi.config.KyuubiConf.{CREDENTIALS_CHECK_INTERVAL, CREDENTIALS_PUSH_POOL_SIZE, CREDENTIALS_RENEWAL_INTERVAL, ENGINE_KEEPALIVE_ENABLED, ENGINE_PROFILE, ENGINE_SECURITY_ENABLED, FRONTEND_PROTOCOLS, FrontendProtocols, SESSION_CLOSE_ON_DISCONNECT, SESSION_IDLE_TIMEOUT}
 import org.apache.kyuubi.engine.ShareLevel
 import org.apache.kyuubi.engine.ShareLevel.ShareLevel
 import org.apache.kyuubi.ha.HighAvailabilityConf.HA_ENGINE_REF_ID
 import org.apache.kyuubi.service.BackendService
 import org.apache.kyuubi.session.{KyuubiSessionImpl, KyuubiSessionManager, SessionHandle}
-import org.apache.kyuubi.shaded.hive.service.rpc.thrift.TProtocolVersion
+import org.apache.kyuubi.shaded.hive.service.rpc.thrift.{TGetInfoType, TProtocolVersion}
 import org.apache.kyuubi.shaded.spark.connect.proto.SparkConnectServiceGrpc
 import org.apache.kyuubi.util.ThreadUtils
 
@@ -66,9 +66,11 @@ class SparkConnectSessionManager(
 
   // Written under the manager monitor in start()/stop(), read elsewhere without locking.
   @volatile private var credentialsPushPool: Option[ExecutorService] = None
+  @volatile private var engineKeepAlivePool: Option[ExecutorService] = None
   @volatile private var credentialsChecker: Option[ScheduledExecutorService] = None
   @volatile private var credentialsActivityWindow: Long = 0L
   @volatile private var checkerCadence: Long = 0L
+  @volatile private var engineKeepAliveEnabled: Boolean = true
 
   private def isStale(session: ConnectSession): Boolean = session.kyuubiSession.isClosed
 
@@ -165,11 +167,64 @@ class SparkConnectSessionManager(
           now - session.lastActivityTime <= credentialsActivityWindow) {
           scheduleCredentialsPush(session)
         }
+        scheduleEngineKeepAlive(session, now)
       }
     }
   }
 
-  /** Starts the credential-push pool and the checker (no-op for non-server managers). */
+  // The engine-side session idle timeout defaults to the same kyuubi.session.idle.timeout as
+  // the server, and nothing in the Connect path refreshes the engine-side counters, so an
+  // engine closes its session and self-stops even under live Connect traffic. Ping through
+  // the session Thrift client at half of that timeout, no more often than the checker
+  // cadence. The engine honors a session conf override of the timeout, so read the
+  // effective value from the session conf.
+  private[grpc] def engineKeepAlivePeriod(session: ConnectSession): Long =
+    math.max(checkerCadence, session.kyuubiSession.sessionConf.get(SESSION_IDLE_TIMEOUT) / 2)
+
+  private def scheduleEngineKeepAlive(session: ConnectSession, now: Long): Unit = {
+    if (!engineKeepAliveEnabled) {
+      return
+    }
+    engineKeepAlivePool.foreach { pool =>
+      if (now - session.lastEngineKeepAliveTime >= engineKeepAlivePeriod(session)) {
+        if (session.keepAliveInFlight.compareAndSet(false, true)) {
+          try {
+            pool.execute(() => engineKeepAlive(session))
+          } catch {
+            case _: RejectedExecutionException =>
+              session.keepAliveInFlight.set(false)
+            case NonFatal(e) =>
+              session.keepAliveInFlight.set(false)
+              warn(s"Error scheduling engine keep alive for session ${session.connectSessionId}", e)
+          }
+        }
+      }
+    }
+  }
+
+  private[grpc] def engineKeepAlive(session: ConnectSession): Unit = {
+    val kyuubiSession = session.kyuubiSession
+    val client = kyuubiSession.client
+    try {
+      if (!kyuubiSession.isClosed && client != null) {
+        client.getInfo(TGetInfoType.CLI_SERVER_NAME)
+        session.lastEngineKeepAliveTime = System.currentTimeMillis()
+      }
+    } catch {
+      case NonFatal(e) if !kyuubiSession.isClosed =>
+        warn(
+          s"Error keeping alive engine session ${session.kyuubiHandle} for " +
+            s"Connect session ${session.connectSessionId}",
+          e)
+    } finally {
+      session.keepAliveInFlight.set(false)
+    }
+  }
+
+  /**
+   * Starts the credential-push pool, the keep alive pool and the checker.
+   * A no-op for non-server managers.
+   */
   def start(): Unit = synchronized {
     if (credentialsPushPool.isDefined) {
       return
@@ -178,14 +233,29 @@ class SparkConnectSessionManager(
       case sessionManager: KyuubiSessionManager =>
         val conf = sessionManager.getConf
         credentialsActivityWindow = conf.get(CREDENTIALS_RENEWAL_INTERVAL)
-        // Cap the cadence at the renewal interval, floor it at 1s (no >0 validator).
+        engineKeepAliveEnabled = conf.get(ENGINE_KEEPALIVE_ENABLED)
+        // Cap the cadence at the renewal interval, floor it at 1s (no >0 validator). When
+        // keep alive is on, also cap it at a quarter of the engine session idle timeout, so
+        // the first ping lands before the engine session dies even for timeouts shorter
+        // than the credentials check interval.
+        val cadenceCeiling =
+          if (engineKeepAliveEnabled) conf.get(SESSION_IDLE_TIMEOUT) / 4 else Long.MaxValue
         val cadence = math.max(
           1000L,
-          math.min(conf.get(CREDENTIALS_CHECK_INTERVAL), credentialsActivityWindow))
+          math.min(
+            conf.get(CREDENTIALS_CHECK_INTERVAL),
+            math.min(
+              credentialsActivityWindow,
+              cadenceCeiling)))
         checkerCadence = cadence
         val poolSize = conf.get(CREDENTIALS_PUSH_POOL_SIZE)
         val pool = ThreadUtils.newDaemonFixedThreadPool(poolSize, "connect-credentials-push")
         credentialsPushPool = Some(pool)
+        // Keep alive pings run on their own small pool so a hung engine cannot starve
+        // credential pushes and pushes cannot delay pings. Two workers drain the per tick
+        // pings fast and one hung engine still leaves one worker for the rest.
+        engineKeepAlivePool =
+          Some(ThreadUtils.newDaemonFixedThreadPool(2, "connect-engine-keep-alive"))
         val checker = ThreadUtils.newDaemonSingleThreadScheduledExecutor(
           "spark-connect-credentials-checker")
         credentialsChecker = Some(checker)
@@ -215,6 +285,10 @@ class SparkConnectSessionManager(
       ThreadUtils.shutdown(pool, Duration(3, TimeUnit.SECONDS))
     }
     credentialsPushPool = None
+    engineKeepAlivePool.foreach { pool =>
+      ThreadUtils.shutdown(pool, Duration(3, TimeUnit.SECONDS))
+    }
+    engineKeepAlivePool = None
   }
 
   def getOrOpen(
@@ -367,7 +441,13 @@ case class ConnectSession(
 
   @volatile var lastActivityTime: Long = System.currentTimeMillis()
 
+  // Starts at 0 so the first checker tick pings the engine right away and a short
+  // session conf override of the idle timeout cannot expire before any ping.
+  @volatile var lastEngineKeepAliveTime: Long = 0L
+
   val streamCount: AtomicInteger = new AtomicInteger()
 
   val pushInFlight: AtomicBoolean = new AtomicBoolean()
+
+  val keepAliveInFlight: AtomicBoolean = new AtomicBoolean()
 }
