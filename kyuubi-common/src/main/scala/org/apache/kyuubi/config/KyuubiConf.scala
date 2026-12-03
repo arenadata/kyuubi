@@ -429,7 +429,8 @@ object KyuubiConf {
   val CREDENTIALS_PUSH_POOL_SIZE: ConfigEntry[Int] =
     buildConf("kyuubi.credentials.push.pool.size")
       .serverOnly
-      .doc("Number of threads in the credential push pool for Spark Connect sessions")
+      .doc("Maximum concurrent credential pushes for Spark Connect sessions. " +
+        "Pushes beyond the cap are retried on the next check interval")
       .version("1.11.1")
       .intConf
       .checkValue(_ > 0, "must be positive")

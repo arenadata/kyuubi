@@ -26,10 +26,10 @@ import io.grpc.stub.{ServerCallStreamObserver, StreamObserver}
 import org.apache.kyuubi.Logging
 
 /**
- * Tracks one in-flight Spark Connect response stream against its [[ConnectSession]]: holds
- * the backend session against the idle-timeout checker and counts the stream for the
- * credentials checker. Release is exactly once per terminal state, and the cancel handler
- * must be registered before the RPC method returns.
+ * Tracks one in-flight Spark Connect RPC against its [[ConnectSession]]: holds the backend
+ * session against the idle-timeout checker and counts the call for the credentials checker.
+ * Release is exactly once per terminal state, and the cancel handler must be registered
+ * before the RPC method returns.
  */
 class SessionStreamHold[T](
     session: ConnectSession,
@@ -37,7 +37,7 @@ class SessionStreamHold[T](
 
   private val released = new AtomicBoolean(false)
 
-  session.streamCount.incrementAndGet()
+  session.activeCalls.incrementAndGet()
   session.kyuubiSession.acquireAccess()
 
   /** Registers the cancel handler, must run before the RPC method returns. */
@@ -50,7 +50,7 @@ class SessionStreamHold[T](
   /** Releases the hold exactly once from any terminal path. */
   def release(): Unit = {
     if (released.compareAndSet(false, true)) {
-      session.streamCount.decrementAndGet()
+      session.activeCalls.decrementAndGet()
       // A stream can outlast the checker window, so mark the session active on release.
       session.lastActivityTime = System.currentTimeMillis()
       try {

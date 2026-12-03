@@ -177,7 +177,7 @@ spark.sql("SELECT current_user()").show()
 
 For active Spark Connect sessions, Kyuubi automatically sends refreshed Hadoop delegation tokens to the engine when they are available.
 By default, Kyuubi pings the engine to keep its session alive (`kyuubi.session.engine.keepalive.enabled`).
-A Kyuubi session with no client requests or open streams can still close after `kyuubi.session.idle.timeout`.
+A Kyuubi session with no client requests, running RPCs or open streams can still close after `kyuubi.session.idle.timeout`.
 
 ## Build kyuubi
 

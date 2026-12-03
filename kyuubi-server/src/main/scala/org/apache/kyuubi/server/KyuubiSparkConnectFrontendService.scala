@@ -95,9 +95,12 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       withErrorHandling(responseObserver) {
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         val session = connectSessionManager.getOrOpen(request.getSessionId, user)
-        session.stub.analyzePlan(
-          request.toBuilder.setUserContext(userContext(user)).build(),
-          responseObserver)
+        // Unary calls hold the session too, so a long one cannot outlive the idle timeout.
+        SessionStreamHold(session, responseObserver) { hold =>
+          session.stub.analyzePlan(
+            request.toBuilder.setUserContext(userContext(user)).build(),
+            hold)
+        }
       }
 
     override def config(
@@ -106,9 +109,11 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       withErrorHandling(responseObserver) {
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         val session = connectSessionManager.getOrOpen(request.getSessionId, user)
-        session.stub.config(
-          request.toBuilder.setUserContext(userContext(user)).build(),
-          responseObserver)
+        SessionStreamHold(session, responseObserver) { hold =>
+          session.stub.config(
+            request.toBuilder.setUserContext(userContext(user)).build(),
+            hold)
+        }
       }
 
     override def addArtifacts(
@@ -167,9 +172,11 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       withErrorHandling(responseObserver) {
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         val session = connectSessionManager.getOrOpen(request.getSessionId, user)
-        session.stub.artifactStatus(
-          request.toBuilder.setUserContext(userContext(user)).build(),
-          responseObserver)
+        SessionStreamHold(session, responseObserver) { hold =>
+          session.stub.artifactStatus(
+            request.toBuilder.setUserContext(userContext(user)).build(),
+            hold)
+        }
       }
 
     override def interrupt(
@@ -178,9 +185,11 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       withErrorHandling(responseObserver) {
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         val session = connectSessionManager.getOrOpen(request.getSessionId, user)
-        session.stub.interrupt(
-          request.toBuilder.setUserContext(userContext(user)).build(),
-          responseObserver)
+        SessionStreamHold(session, responseObserver) { hold =>
+          session.stub.interrupt(
+            request.toBuilder.setUserContext(userContext(user)).build(),
+            hold)
+        }
       }
 
     override def reattachExecute(
@@ -204,9 +213,11 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         connectSessionManager.get(request.getSessionId) match {
           case Some(session) =>
-            session.stub.releaseExecute(
-              request.toBuilder.setUserContext(userContext(user)).build(),
-              responseObserver)
+            SessionStreamHold(session, responseObserver) { hold =>
+              session.stub.releaseExecute(
+                request.toBuilder.setUserContext(userContext(user)).build(),
+                hold)
+            }
           case None =>
             // if the session doesn't exist, this will just be a noop.
             responseObserver.onNext(ReleaseExecuteResponse.newBuilder()
@@ -238,7 +249,11 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       withErrorHandling(responseObserver) {
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         val session = connectSessionManager.getOrOpen(request.getSessionId, user)
-        session.stub.fetchErrorDetails(request, responseObserver)
+        SessionStreamHold(session, responseObserver) { hold =>
+          session.stub.fetchErrorDetails(
+            request.toBuilder.setUserContext(userContext(user)).build(),
+            hold)
+        }
       }
   }
 

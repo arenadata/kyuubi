@@ -17,10 +17,12 @@
 
 package org.apache.kyuubi.server.grpc
 
+import java.util.concurrent.CountDownLatch
+
 import io.grpc.{Context, ManagedChannel}
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.{any, eq => meq}
-import org.mockito.Mockito.{atLeastOnce, doNothing, doThrow, never, times, verify, verifyNoInteractions, when}
+import org.mockito.Mockito.{atLeast, atLeastOnce, doAnswer, doNothing, doThrow, never, times, verify, verifyNoInteractions, when}
 import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.kyuubi.{KyuubiException, KyuubiFunSuite}
@@ -383,12 +385,13 @@ class SparkConnectSessionManagerSuite extends KyuubiFunSuite with MockitoSugar {
       KyuubiConf(loadSysDefault = false).set(SESSION_IDLE_TIMEOUT, 300000L))
 
     val session = manager.getOrOpen("s1", "john")
-    // half of the 5 minute override, while the server level 6 hour default would give
-    // a period of 3 hours and never ping a session the engine closes after 5 minutes
+    // Half of the 5 minute override. The period never involves the server level conf, so
+    // a session the engine closes after 5 minutes is pinged in time even on a server
+    // whose own idle timeout and check interval are hours.
     assert(manager.engineKeepAlivePeriod(session) === 150000L)
   }
 
-  test("checkActiveSessions: pings sessions through the pool, throttled by the keep alive period") {
+  test("engine keep alive: the first ping goes out at once and the period is the session's") {
     val backendService = mock[BackendService]
     val kyuubiSessionManager = mock[KyuubiSessionManager]
     val client = mock[KyuubiSyncThriftClient]
@@ -408,12 +411,13 @@ class SparkConnectSessionManagerSuite extends KyuubiFunSuite with MockitoSugar {
 
     manager.start()
     try {
-      val session = manager.getOrOpen("s1", "john")
-      session.lastEngineKeepAliveTime = 0L
-      manager.checkActiveSessions()
+      manager.getOrOpen("s1", "john")
+      // The first ping is chained with no delay, it does not wait for a checker tick.
       eventually {
         verify(client, atLeastOnce()).getInfo(any())
       }
+      // The next ping follows the session conf override (300s / 2), so no second ping
+      // lands inside the test window, and the checker tick does not re-trigger pings either.
       manager.checkActiveSessions()
       verify(client, times(1)).getInfo(any())
     } finally {
@@ -421,7 +425,7 @@ class SparkConnectSessionManagerSuite extends KyuubiFunSuite with MockitoSugar {
     }
   }
 
-  test("checkActiveSessions: engine keep alive can be disabled") {
+  test("engine keep alive: can be disabled") {
     val backendService = mock[BackendService]
     val kyuubiSessionManager = mock[KyuubiSessionManager]
     val client = mock[KyuubiSyncThriftClient]
@@ -438,14 +442,97 @@ class SparkConnectSessionManagerSuite extends KyuubiFunSuite with MockitoSugar {
 
     manager.start()
     try {
-      val session = manager.getOrOpen("s1", "john")
-      session.lastEngineKeepAliveTime = 0L
+      manager.getOrOpen("s1", "john")
       manager.checkActiveSessions()
 
       verify(client, never()).getInfo(any())
     } finally {
       manager.stop()
     }
+  }
+
+  test("engine keep alive: stops the chain when a ping hangs past the stuck threshold") {
+    val backendService = mock[BackendService]
+    val kyuubiSessionManager = mock[KyuubiSessionManager]
+    when(backendService.sessionManager).thenReturn(kyuubiSessionManager)
+    when(kyuubiSessionManager.getConf).thenReturn(KyuubiConf(loadSysDefault = false))
+    val manager = makeManager(backendService, mock[ManagedChannel])
+    val stuckHandle = SessionHandle(java.util.UUID.randomUUID())
+    val healthyHandle = SessionHandle(java.util.UUID.randomUUID())
+    val stuckSession = mock[KyuubiSessionImpl]
+    val healthySession = mock[KyuubiSessionImpl]
+    val stuckClient = mock[KyuubiSyncThriftClient]
+    val healthyClient = mock[KyuubiSyncThriftClient]
+    when(backendService.openSession(any(), any(), any(), any(), any()))
+      .thenReturn(stuckHandle, healthyHandle)
+    when(kyuubiSessionManager.getSession(stuckHandle)).thenReturn(stuckSession)
+    when(kyuubiSessionManager.getSession(healthyHandle)).thenReturn(healthySession)
+    when(stuckSession.engineConnectUrl).thenReturn(Some("localhost:1"))
+    when(healthySession.engineConnectUrl).thenReturn(Some("localhost:1"))
+    // A 3s idle timeout gives a 1.5s keep alive period in both sessions.
+    when(stuckSession.sessionConf).thenReturn(
+      KyuubiConf(loadSysDefault = false).set(SESSION_IDLE_TIMEOUT, 3000L))
+    when(healthySession.sessionConf).thenReturn(
+      KyuubiConf(loadSysDefault = false).set(SESSION_IDLE_TIMEOUT, 3000L))
+    when(stuckSession.client).thenReturn(stuckClient)
+    when(healthySession.client).thenReturn(healthyClient)
+    val unblock = new CountDownLatch(1)
+    doAnswer { _ =>
+      unblock.await()
+      null
+    }.when(stuckClient).getInfo(any())
+
+    manager.keepAliveStuckThresholdMs = 1500L
+    manager.start()
+    try {
+      manager.getOrOpen("s-stuck", "john")
+      manager.getOrOpen("s-healthy", "john")
+      eventually {
+        verify(stuckClient, times(1)).getInfo(any())
+      }
+      // A few periods later the stuck session crosses the threshold and its chain stops.
+      Thread.sleep(6000)
+      // The healthy session keeps pinging, so the machinery itself is alive.
+      eventually {
+        verify(healthyClient, atLeast(2)).getInfo(any())
+      }
+      // Let the hung ping finish, then wait out more periods: the dead chain must not
+      // resurrect now that the ping is no longer in flight.
+      unblock.countDown()
+      Thread.sleep(4000)
+      verify(stuckClient, times(1)).getInfo(any())
+    } finally {
+      // Release the latched ping even on failure, or stop() would wait on the worker.
+      unblock.countDown()
+      manager.stop()
+      manager.keepAliveStuckThresholdMs = 60000L
+    }
+  }
+
+  test("engineKeepAliveTick: a chain step dies with a closed or removed session") {
+    val backendService = mock[BackendService]
+    val manager = makeManager(backendService, mock[ManagedChannel])
+    val handle = SessionHandle(java.util.UUID.randomUUID())
+    val sessionMgr = mock[SessionManager]
+    val kyuubiSession = mock[KyuubiSessionImpl]
+    val client = mock[KyuubiSyncThriftClient]
+    when(backendService.openSession(any(), any(), any(), any(), any())).thenReturn(handle)
+    when(backendService.sessionManager).thenReturn(sessionMgr)
+    when(sessionMgr.getSession(handle)).thenReturn(kyuubiSession)
+    when(kyuubiSession.engineConnectUrl).thenReturn(Some("localhost:1"))
+    when(kyuubiSession.client).thenReturn(client)
+
+    // No manager.start(), so no chain runs on its own. Drive one step by hand.
+    val session = manager.getOrOpen("s1", "john")
+    // A closed backend session ends the chain even while the entry is still mapped.
+    when(kyuubiSession.isClosed).thenReturn(true)
+    manager.engineKeepAliveTick(session)
+    verify(client, never()).getInfo(any())
+
+    when(kyuubiSession.isClosed).thenReturn(false)
+    manager.release("s1")
+    manager.engineKeepAliveTick(session)
+    verify(client, never()).getInfo(any())
   }
 
   test("start/stop: tolerated for a non-Kyuubi session manager") {
