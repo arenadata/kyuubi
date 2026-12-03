@@ -17,7 +17,7 @@
 
 package org.apache.kyuubi.util
 
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.{CountDownLatch, RejectedExecutionException, TimeUnit}
 
 import org.apache.kyuubi.KyuubiFunSuite
 
@@ -75,5 +75,33 @@ class ThreadUtilsSuite extends KyuubiFunSuite {
     assert(pool.getCorePoolSize == 2)
     ThreadUtils.shutdown(pool)
     assert(pool.isShutdown)
+  }
+
+  test("New daemon cached thread pool with a cap rejects beyond the cap") {
+    val pool = ThreadUtils.newDaemonCachedThreadPool("ThreadUtilsCappedTest", 1)
+    try {
+      val gate = new CountDownLatch(1)
+      val done = new CountDownLatch(1)
+      pool.execute(new Runnable {
+        override def run(): Unit = {
+          gate.await()
+          done.countDown()
+        }
+      })
+      // The only permitted thread is busy: a new submission can neither queue nor grow
+      // the pool, so it is rejected instead of piling up behind the running task.
+      intercept[RejectedExecutionException] {
+        pool.execute(new Runnable { override def run(): Unit = () })
+      }
+      gate.countDown()
+      assert(done.await(10, TimeUnit.SECONDS))
+      // The idle worker returns to polling (and gets reaped after the keepalive), so the
+      // pool accepts new work again afterwards. Give it a moment to come back.
+      eventually {
+        pool.execute(new Runnable { override def run(): Unit = () })
+      }
+    } finally {
+      ThreadUtils.shutdown(pool)
+    }
   }
 }
