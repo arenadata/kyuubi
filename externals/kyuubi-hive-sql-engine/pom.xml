@@ -35,6 +35,7 @@
         <enforcer.maxJdkVersion>21</enforcer.maxJdkVersion>
         <!-- Hive partition filters are generated with ANTLR 4.9.3, independently of Spark. -->
         <antlr4.version>4.9.3</antlr4.version>
+        <tez.dependency.scope>test</tez.dependency.scope>
         <tez.version>0.10.5.3-4.5.0-1</tez.version>
     </properties>
 
@@ -237,13 +238,15 @@
             <groupId>org.apache.tez</groupId>
             <artifactId>tez-mapreduce</artifactId>
             <version>${tez.version}</version>
-            <scope>test</scope>
+            <scope>${tez.dependency.scope}</scope>
+            <optional>true</optional>
         </dependency>
         <dependency>
             <groupId>org.apache.tez</groupId>
             <artifactId>tez-dag</artifactId>
             <version>${tez.version}</version>
-            <scope>test</scope>
+            <scope>${tez.dependency.scope}</scope>
+            <optional>true</optional>
         </dependency>
 
         <!-- DataNucleus JDO required for embedded Hive metastore in tests -->
@@ -344,4 +347,13 @@
         <testOutputDirectory>target/scala-${scala.binary.version}/test-classes</testOutputDirectory>
     </build>
 
+    <profiles>
+        <profile>
+            <id>hive-it-runtime</id>
+            <properties>
+                <!-- Include Tez and its unshaded Hadoop dependencies when starting the engine in Hive IT. -->
+                <tez.dependency.scope>compile</tez.dependency.scope>
+            </properties>
+        </profile>
+    </profiles>
 </project>
