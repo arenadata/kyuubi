@@ -24,8 +24,7 @@ import scala.collection.JavaConverters._
 import scala.concurrent.duration.Duration
 import scala.util.control.NonFatal
 
-import io.grpc.ManagedChannel
-import io.grpc.ManagedChannelBuilder
+import io.grpc.{Grpc, InsecureChannelCredentials, ManagedChannel, TlsChannelCredentials}
 
 import org.apache.kyuubi.{KyuubiException, Logging}
 import org.apache.kyuubi.config.KyuubiConf.{CREDENTIALS_CHECK_INTERVAL, CREDENTIALS_PUSH_POOL_SIZE, CREDENTIALS_RENEWAL_INTERVAL, ENGINE_KEEPALIVE_ENABLED, ENGINE_PROFILE, ENGINE_SECURITY_ENABLED, FRONTEND_PROTOCOLS, FrontendProtocols, SESSION_CLOSE_ON_DISCONNECT, SESSION_IDLE_TIMEOUT}
@@ -33,6 +32,7 @@ import org.apache.kyuubi.engine.ShareLevel
 import org.apache.kyuubi.engine.ShareLevel.ShareLevel
 import org.apache.kyuubi.ha.HighAvailabilityConf.HA_ENGINE_REF_ID
 import org.apache.kyuubi.service.BackendService
+import org.apache.kyuubi.service.authentication.EngineCertificate
 import org.apache.kyuubi.session.{KyuubiSessionImpl, KyuubiSessionManager, SessionHandle}
 import org.apache.kyuubi.shaded.hive.service.rpc.thrift.{TGetInfoType, TProtocolVersion}
 import org.apache.kyuubi.shaded.spark.connect.proto.SparkConnectServiceGrpc
@@ -45,22 +45,23 @@ class SparkConnectSessionManager(
   // Bounds the retry loop for repeated open races against sessions that go stale.
   final private val MaxResolveAttempts = 3
 
-  protected def buildChannel(connectUrl: String): ManagedChannel = {
-    if (backendService.sessionManager.getConf.get(ENGINE_SECURITY_ENABLED)) {
-      ManagedChannelBuilder
-        .forTarget(connectUrl)
-        .usePlaintext()
-        .intercept(new KyuubiEngineTokenClientInterceptor)
-        .asInstanceOf[ManagedChannelBuilder[_]]
-        .build()
-    } else {
-      ManagedChannelBuilder
-        .forTarget(connectUrl)
-        .usePlaintext()
-        .asInstanceOf[ManagedChannelBuilder[_]]
-        .build()
+  protected def buildChannel(
+      connectUrl: String,
+      certificateFingerprint: Option[String]): ManagedChannel = {
+    val credentials = certificateFingerprint match {
+      case Some(fingerprint) =>
+        TlsChannelCredentials.newBuilder()
+          .trustManager(EngineCertificate.trustManager(fingerprint))
+          .build()
+      case None => InsecureChannelCredentials.create()
     }
+    val builder = Grpc.newChannelBuilder(connectUrl, credentials)
+    if (backendService.sessionManager.getConf.get(ENGINE_SECURITY_ENABLED)) {
+      builder.intercept(new KyuubiEngineTokenClientInterceptor)
+    }
+    builder.build()
   }
+
 
   private val sessions = new ConcurrentHashMap[String, ConnectSession]()
 
@@ -426,7 +427,7 @@ class SparkConnectSessionManager(
       val connectUrl = kyuubiSession.engineConnectUrl.getOrElse(
         throw new KyuubiException(
           s"Engine for Connect session $sessionId did not register a Connect URL"))
-      val channel = buildChannel(connectUrl)
+      val channel = buildChannel(connectUrl, kyuubiSession.engineCertificateFingerprint)
       val session = ConnectSession(
         sessionId,
         handle,

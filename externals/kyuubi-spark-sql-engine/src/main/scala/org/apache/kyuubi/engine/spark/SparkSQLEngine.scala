@@ -84,7 +84,8 @@ case class SparkSQLEngine(spark: SparkSession) extends Serverable("SparkSQLEngin
       if (conf.get(ENGINE_SECURITY_ENABLED)) {
         InternalSecurityAccessor.initialize(conf, false)
       }
-      val port = SparkConnectServerHelper.start(spark)
+      val certificate = frontendServices.head.engineCertificate
+      val port = SparkConnectServerHelper.start(spark, certificate.map(_.keyManagerFactory))
       val host = JavaUtils.findLocalInetAddress.getHostAddress
       _connectUrl = Some(s"$host:$port")
       info(s"SparkConnect server started at ${_connectUrl.get}")

@@ -476,11 +476,16 @@ private[kyuubi] object KyuubiSyncThriftClient extends Logging {
       port: Int,
       socketTimeout: Int,
       connectionTimeout: Int,
-      maxMessageSize: Int): TProtocol = {
+      maxMessageSize: Int,
+      certificateFingerprint: Option[String]): TProtocol = {
     val tConf = TConfiguration.custom().setMaxMessageSize(maxMessageSize).build()
     // A SASL frame carries a whole message, and Thrift rejects frames above the max frame size.
     tConf.setMaxFrameSize(math.max(tConf.getMaxFrameSize, tConf.getMaxMessageSize))
-    val tSocket = new TSocket(tConf, host, port, socketTimeout, connectionTimeout)
+    val tSocket = certificateFingerprint match {
+      case Some(fingerprint) =>
+        new EngineTlsSocket(tConf, host, port, socketTimeout, connectionTimeout, fingerprint)
+      case None => new TSocket(tConf, host, port, socketTimeout, connectionTimeout)
+    }
     val tTransport = PlainSASLHelper.getPlainTransport(user, passwd, tSocket)
     tTransport.open()
     new TBinaryProtocol(tTransport)
@@ -491,7 +496,8 @@ private[kyuubi] object KyuubiSyncThriftClient extends Logging {
       password: String,
       host: String,
       port: Int,
-      conf: KyuubiConf): KyuubiSyncThriftClient = {
+      conf: KyuubiConf,
+      certificateFingerprint: Option[String]): KyuubiSyncThriftClient = {
     val passwd = Option(password).filter(_.nonEmpty).getOrElse("anonymous")
     val loginTimeout = conf.get(ENGINE_LOGIN_TIMEOUT).toInt
     val maxMessageSize = conf.get(KyuubiConf.FRONTEND_THRIFT_CLIENT_MAX_MESSAGE_SIZE)
@@ -499,7 +505,15 @@ private[kyuubi] object KyuubiSyncThriftClient extends Logging {
     val aliveProbeInterval = conf.get(KyuubiConf.ENGINE_ALIVE_PROBE_INTERVAL).toInt
     val aliveTimeout = conf.get(KyuubiConf.ENGINE_ALIVE_TIMEOUT)
 
-    val tProtocol = createTProtocol(user, passwd, host, port, 0, loginTimeout, maxMessageSize)
+    val tProtocol = createTProtocol(
+      user,
+      passwd,
+      host,
+      port,
+      0,
+      loginTimeout,
+      maxMessageSize,
+      certificateFingerprint)
 
     val aliveProbeProtocol =
       if (aliveProbeEnabled) {
@@ -510,7 +524,8 @@ private[kyuubi] object KyuubiSyncThriftClient extends Logging {
           port,
           aliveProbeInterval,
           loginTimeout,
-          maxMessageSize))
+          maxMessageSize,
+          certificateFingerprint))
       } else {
         None
       }

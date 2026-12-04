@@ -3196,6 +3196,15 @@ object KyuubiConf {
       .stringConf
       .createWithDefault("AES/CBC/PKCS5PADDING")
 
+  val ENGINE_SSL_ENABLED: ConfigEntry[Boolean] =
+    buildConf("kyuubi.engine.ssl.enabled")
+      .doc("Whether the Kyuubi server and engines communicate only over TLS. Each engine creates " +
+        "its own certificate, which the server verifies against service discovery, so only " +
+        "Kyuubi and its engines should be able to write there.")
+      .version("1.11.1")
+      .booleanConf
+      .createWithDefault(false)
+
   val SESSION_NAME: OptionalConfigEntry[String] =
     buildConf("kyuubi.session.name")
       .doc("A human readable name of the session and we use empty string by default. " +

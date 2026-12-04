@@ -43,7 +43,9 @@ class SparkConnectSessionManagerSuite extends KyuubiFunSuite with MockitoSugar {
       backendService: BackendService,
       channel: ManagedChannel): SparkConnectSessionManager =
     new SparkConnectSessionManager(backendService) {
-      override protected def buildChannel(connectUrl: String): ManagedChannel = channel
+      override protected def buildChannel(
+          connectUrl: String,
+          certificateFingerprint: Option[String]): ManagedChannel = channel
     }
 
   /** Open a session via getOrOpen with mocked dependencies. */
@@ -205,7 +207,9 @@ class SparkConnectSessionManagerSuite extends KyuubiFunSuite with MockitoSugar {
     val ch2 = mock[ManagedChannel]
     var callCount = 0
     val manager = new SparkConnectSessionManager(backendService) {
-      override protected def buildChannel(connectUrl: String): ManagedChannel = {
+      override protected def buildChannel(
+          connectUrl: String,
+          certificateFingerprint: Option[String]): ManagedChannel = {
         callCount += 1
         if (callCount == 1) ch1 else ch2
       }

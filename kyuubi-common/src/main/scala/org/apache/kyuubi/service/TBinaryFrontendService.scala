@@ -25,6 +25,8 @@ import javax.net.ssl.{KeyManagerFactory, SSLServerSocket}
 
 import org.apache.kyuubi.{KyuubiException, Logging}
 import org.apache.kyuubi.config.KyuubiConf
+import org.apache.kyuubi.config.KyuubiReservedKeys.KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT
+import org.apache.kyuubi.service.authentication.EngineCertificate
 import org.apache.kyuubi.shaded.hive.service.rpc.thrift._
 import org.apache.kyuubi.shaded.thrift.protocol.TBinaryProtocol
 import org.apache.kyuubi.shaded.thrift.server.{TServer, TThreadPoolServer}
@@ -56,6 +58,14 @@ abstract class TBinaryFrontendService(name: String)
   protected var keyStorePath: Option[String] = None
   protected var keyStorePassword: Option[String] = None
   protected var keyStoreType: Option[String] = None
+
+  /** The certificate of the engine if it serves TLS, the Kyuubi server has its own SSL settings. */
+  lazy val engineCertificate: Option[EngineCertificate] =
+    if (!isServer() && conf.get(ENGINE_SSL_ENABLED)) Some(EngineCertificate.generate()) else None
+
+  override def attributes: Map[String, String] =
+    super.attributes ++
+      engineCertificate.map(KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT -> _.fingerprint)
 
   // Removed OOM hook since Kyuubi #1800 to respect the hive server2 #2383
 
@@ -101,7 +111,9 @@ abstract class TBinaryFrontendService(name: String)
             disallowedSslProtocols,
             includeCipherSuites)
         } else {
-          new TServerSocket(new ServerSocket(portNum, -1, serverAddr))
+          new TServerSocket(engineCertificate
+            .map(_.createServerSocket(portNum, serverAddr))
+            .getOrElse(new ServerSocket(portNum, -1, serverAddr)))
         }
       _actualPort = tServerSocket.getServerSocket.getLocalPort
       val maxMessageSize = conf.get(FRONTEND_THRIFT_MAX_MESSAGE_SIZE)

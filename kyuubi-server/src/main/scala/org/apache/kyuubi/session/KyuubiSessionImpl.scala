@@ -30,8 +30,8 @@ import org.apache.kyuubi.config.KyuubiReservedKeys._
 import org.apache.kyuubi.engine.{EngineProfile, EngineProfileResolver, EngineRef, KyuubiApplicationManager}
 import org.apache.kyuubi.events.{EventBus, KyuubiSessionEvent}
 import org.apache.kyuubi.ha.HighAvailabilityConf.HA_ENGINE_REF_ID
+import org.apache.kyuubi.ha.client.{DiscoveryClient, ServiceNodeInfo}
 import org.apache.kyuubi.ha.client.DiscoveryClientProvider._
-import org.apache.kyuubi.ha.client.ServiceNodeInfo
 import org.apache.kyuubi.operation.{Operation, OperationHandle}
 import org.apache.kyuubi.operation.log.OperationLog
 import org.apache.kyuubi.service.authentication.InternalSecurityAccessor
@@ -139,6 +139,10 @@ class KyuubiSessionImpl(
   def client: KyuubiSyncThriftClient = _client
   def engineConnectUrl: Option[String] = Option(_client).flatMap(_.engineConnectUrl)
 
+  // defined if the engine serves TLS
+  @volatile private var _engineCertificateFingerprint: Option[String] = None
+  def engineCertificateFingerprint: Option[String] = _engineCertificateFingerprint
+
   @volatile private var _engineSessionHandle: SessionHandle = _
 
   @volatile private var openSessionError: Option[Throwable] = None
@@ -162,6 +166,34 @@ class KyuubiSessionImpl(
     }
   }
 
+  /**
+   * Get or create the engine, and the fingerprint of its certificate if it serves TLS. An engine
+   * launched before TLS was required is replaced.
+   */
+  private def getOrCreateEngine(
+      discoveryClient: DiscoveryClient,
+      extraEngineLog: Option[OperationLog]): ((String, Int), Option[String]) = {
+    def getOrCreate(): ((String, Int), Option[String]) = {
+      val hostPort = engine.getOrCreate(discoveryClient, extraEngineLog)
+      val node = engine.getServiceNode(discoveryClient, hostPort)
+      (hostPort, node.flatMap(_.attributes.get(KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT)))
+    }
+
+    val found = getOrCreate()
+    if (found._2.isDefined || !sessionManager.getConf.get(ENGINE_SSL_ENABLED)) {
+      found
+    } else {
+      warn(s"Replacing engine [${engine.engineSpace} ${found._1}], it does not serve TLS")
+      engine.deregister(discoveryClient, found._1)
+      val replacement = getOrCreate()
+      if (replacement._2.isEmpty) {
+        throw KyuubiSQLException(s"Engine [${engine.engineSpace} ${replacement._1}] does not " +
+          s"serve TLS, but ${ENGINE_SSL_ENABLED.key} is enabled")
+      }
+      replacement
+    }
+  }
+
   private[kyuubi] def openEngineSession(extraEngineLog: Option[OperationLog] = None): Unit =
     handleSessionException {
       withDiscoveryClient(sessionConf) { discoveryClient =>
@@ -171,6 +203,8 @@ class KyuubiSessionImpl(
         sessionConf.set(
           FRONTEND_PROTOCOLS.key,
           sessionManager.getConf.get(FRONTEND_PROTOCOLS).mkString(","))
+        // a client must not turn TLS off
+        sessionConf.set(ENGINE_SSL_ENABLED, sessionManager.getConf.get(ENGINE_SSL_ENABLED))
 
         var openEngineSessionConf =
           optimizedConf ++ Map(KYUUBI_SESSION_HANDLE_KEY -> handle.identifier.toString)
@@ -197,7 +231,8 @@ class KyuubiSessionImpl(
         var attempt = 0
         var shouldRetry = true
         while (attempt <= maxAttempts && shouldRetry) {
-          val (host, port) = engine.getOrCreate(discoveryClient, extraEngineLog)
+          val ((host, port), certificateFingerprint) =
+            getOrCreateEngine(discoveryClient, extraEngineLog)
 
           def deregisterEngine(): Unit =
             try {
@@ -215,8 +250,14 @@ class KyuubiSessionImpl(
               } else {
                 Option(password).filter(_.nonEmpty).getOrElse("anonymous")
               }
-            engineClient =
-              KyuubiSyncThriftClient.createClient(user, passwd, host, port, sessionConf)
+            engineClient = KyuubiSyncThriftClient.createClient(
+              user,
+              passwd,
+              host,
+              port,
+              sessionConf,
+              certificateFingerprint)
+            _engineCertificateFingerprint = certificateFingerprint
             _engineSessionHandle =
               engineClient.openSession(protocol, user, passwd, openEngineSessionConf)
             _client = engineClient
