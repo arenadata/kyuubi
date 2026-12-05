@@ -61,10 +61,11 @@ and PostgreSQL suites additionally use the existing single-service Testcontainer
 (`trinodb/trino:411` and `postgres:16.1`); they need a working Docker-compatible runtime.
 They do not require the `system-tests` images or an external Hadoop cluster.
 
-Use JDK 21 and build the selected modules and their dependencies from the repository root:
+Use JDK 21 and build the selected modules and their dependencies from the repository root.
+Include `hive-it-runtime` in both Hive IT commands so the separate Hive engine process can load Tez and Hadoop.
 
 ```bash
-./build/mvn -Pscala-2.13,spark-3.5,java-21,flink-provided,jdbc-shaded \
+./build/mvn -Pscala-2.13,spark-3.5,java-21,flink-provided,jdbc-shaded,hive-it-runtime \
   -pl kyuubi-server,integration-tests/kyuubi-hive-it,integration-tests/kyuubi-trino-it,integration-tests/kyuubi-jdbc-it \
   -am install -DskipTests
 ```
@@ -77,7 +78,7 @@ ScalaTest suites with `-Dsuites` (a comma-separated list of fully qualified clas
   -pl kyuubi-server test -Dtest=none \
   -Dsuites=org.apache.kyuubi.engine.EngineProfileJdbcSuite,org.apache.kyuubi.engine.EngineProfileJdbcLogSuite,org.apache.kyuubi.server.api.v1.EngineProfileRestSuite
 
-./build/mvn -Pscala-2.13,spark-3.5,java-21,flink-provided,jdbc-shaded \
+./build/mvn -Pscala-2.13,spark-3.5,java-21,flink-provided,jdbc-shaded,hive-it-runtime \
   -pl integration-tests/kyuubi-hive-it test -Dtest=none \
   -Dsuites=org.apache.kyuubi.it.hive.operation.HiveEngineProfileSuite
 
