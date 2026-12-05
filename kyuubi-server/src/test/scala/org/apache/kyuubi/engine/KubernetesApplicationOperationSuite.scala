@@ -34,15 +34,19 @@ class KubernetesApplicationOperationSuite extends KyuubiFunSuite {
   test("Kubernetes HTTP client lists pods with the server runtime dependencies") {
     val requestedPath = new AtomicReference[String]()
     val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
-    server.createContext("/", exchange => {
-      requestedPath.set(exchange.getRequestURI.getPath)
-      val response = """{"apiVersion":"v1","kind":"PodList","metadata":{},"items":[
-        |{"apiVersion":"v1","kind":"Pod","metadata":{"name":"release45-driver"}}]}"""
-        .stripMargin.getBytes(UTF_8)
-      exchange.getResponseHeaders.set("Content-Type", "application/json")
-      exchange.sendResponseHeaders(200, response.length)
-      try exchange.getResponseBody.write(response) finally exchange.close()
-    })
+    server.createContext(
+      "/",
+      exchange => {
+        requestedPath.set(exchange.getRequestURI.getPath)
+        val response =
+          """{"apiVersion":"v1","kind":"PodList","metadata":{},"items":[
+            |{"apiVersion":"v1","kind":"Pod","metadata":{"name":"release45-driver"}}]}"""
+            .stripMargin.getBytes(UTF_8)
+        exchange.getResponseHeaders.set("Content-Type", "application/json")
+        exchange.sendResponseHeaders(200, response.length)
+        try exchange.getResponseBody.write(response)
+        finally exchange.close()
+      })
     server.start()
     val config = new ConfigBuilder()
       .withMasterUrl(s"http://127.0.0.1:${server.getAddress.getPort}")

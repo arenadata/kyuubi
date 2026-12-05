@@ -103,7 +103,8 @@ class StatementResourceSuite extends KyuubiFunSuite with TrinoRestFrontendTestHe
             data.asInstanceOf[JsonQueryData].getJsonParser,
             qr.getColumns,
             false)
-          try rows.asScala.toList.map(_.asScala.toList) finally rows.close()
+          try rows.asScala.toList.map(_.asScala.toList)
+          finally rows.close()
         }
         .getOrElse(List[List[Any]]())
       val nextResponse = Option(qr.getNextUri).map {

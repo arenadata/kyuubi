@@ -98,7 +98,9 @@ class TrinoClientApiSuite extends KyuubiFunSuite with TrinoRestFrontendTestHelpe
     def getData(trino: StatementClient): (Boolean, List[List[Any]]) = {
       if (trino.isRunning) {
         val rows = trino.currentRows()
-        val data = try rows.asScala.toList.map(_.asScala.toList) finally rows.close()
+        val data =
+          try rows.asScala.toList.map(_.asScala.toList)
+          finally rows.close()
         trino.advance()
         if (data.nonEmpty) {
           (true, data)
