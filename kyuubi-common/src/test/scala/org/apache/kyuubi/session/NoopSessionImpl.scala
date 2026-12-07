@@ -28,4 +28,7 @@ class NoopSessionImpl(
     sessionManager: SessionManager)
   extends AbstractSession(protocol, user, password, ipAddress, conf, sessionManager) {
   override def open(): Unit = {}
+
+  /** Exposes the operation-scoped acquire/release pair an ordinary RPC runs through. */
+  def callWithAcquireRelease(): Unit = withAcquireRelease(userAccess = true) {}
 }

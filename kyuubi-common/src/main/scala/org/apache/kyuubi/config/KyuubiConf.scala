@@ -426,6 +426,16 @@ object KyuubiConf {
       .checkValue(_ >= Duration.ofSeconds(3).toMillis, "Minimum 3 seconds")
       .createWithDefault(Duration.ofHours(6).toMillis)
 
+  val CREDENTIALS_PUSH_POOL_SIZE: ConfigEntry[Int] =
+    buildConf("kyuubi.credentials.push.pool.size")
+      .serverOnly
+      .doc("Maximum concurrent credential pushes for Spark Connect sessions. " +
+        "Pushes beyond the cap are retried on the next check interval")
+      .version("1.11.1")
+      .intConf
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefault(4)
+
   val CREDENTIALS_HADOOP_FS_ENABLED: ConfigEntry[Boolean] =
     buildConf("kyuubi.credentials.hadoopfs.enabled")
       .doc("Whether to renew Hadoop filesystem delegation tokens")
@@ -1951,6 +1961,18 @@ object KyuubiConf {
       .version("1.6.0")
       .booleanConf
       .createWithDefault(false)
+
+  val ENGINE_KEEPALIVE_ENABLED: ConfigEntry[Boolean] =
+    buildConf("kyuubi.session.engine.keepalive.enabled")
+      .serverOnly
+      .doc("Whether the Spark Connect session manager pings the engine session through its " +
+        "Thrift client, so it survives its own idle timeout under Connect traffic. Disabling " +
+        "this makes an active Connect session lose its engine session after " +
+        "kyuubi.session.idle.timeout, and the engine itself stops once " +
+        "kyuubi.session.engine.idle.timeout expires with no sessions left.")
+      .version("1.11.1")
+      .booleanConf
+      .createWithDefault(true)
 
   val ENGINE_ALIVE_PROBE_INTERVAL: ConfigEntry[Long] =
     buildConf("kyuubi.session.engine.alive.probe.interval")

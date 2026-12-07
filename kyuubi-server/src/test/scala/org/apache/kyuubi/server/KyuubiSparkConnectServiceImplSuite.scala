@@ -23,16 +23,17 @@ import java.util.concurrent.atomic.AtomicInteger
 import io.grpc.{ManagedChannel, ManagedChannelBuilder, Metadata, Server}
 import io.grpc.inprocess.{InProcessChannelBuilder, InProcessServerBuilder}
 import io.grpc.stub.{MetadataUtils, StreamObserver}
+import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.kyuubi.{KyuubiFunSuite, Utils}
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
-import org.apache.kyuubi.server.grpc.SparkConnectSessionManager
+import org.apache.kyuubi.server.grpc.{ConnectSession, SparkConnectSessionManager}
 import org.apache.kyuubi.service.NoopSparkConnectServer
-import org.apache.kyuubi.session.SessionHandle
+import org.apache.kyuubi.session.{KyuubiSessionImpl, SessionHandle}
 import org.apache.kyuubi.shaded.spark.connect.proto._
 
-class KyuubiSparkConnectServiceImplSuite extends KyuubiFunSuite {
+class KyuubiSparkConnectServiceImplSuite extends KyuubiFunSuite with MockitoSugar {
 
   private val capturedContexts = new ConcurrentLinkedQueue[UserContext]()
   private val releasedSessions = new ConcurrentLinkedQueue[String]()
@@ -154,7 +155,9 @@ class KyuubiSparkConnectServiceImplSuite extends KyuubiFunSuite {
           override protected def createSessionManager(): SparkConnectSessionManager =
             new SparkConnectSessionManager(null) {
               private val fixedSession = ConnectSession(
+                "fixed-session",
                 SessionHandle(java.util.UUID.randomUUID()),
+                mock[KyuubiSessionImpl],
                 engineChannel,
                 SparkConnectServiceGrpc.newStub(engineChannel))
               override def getOrOpen(sessionId: String, username: String): ConnectSession = {
@@ -165,6 +168,8 @@ class KyuubiSparkConnectServiceImplSuite extends KyuubiFunSuite {
               override def release(sessionId: String, closeKyuubiSession: Boolean = true): Unit =
                 releasedSessions.add(sessionId)
               override def closeAll(): Unit = ()
+              override def start(): Unit = ()
+              override def stop(): Unit = ()
             }
         })
     }
