@@ -36,7 +36,9 @@ class EngineCertificateSuite extends KyuubiFunSuite {
 
   test("only the certificate with the expected fingerprint is trusted") {
     val certificate = EngineCertificate.generate()
-    val serverSocket = certificate.createServerSocket(0, localhost)
+    val serverContext = SSLContext.getInstance("TLS")
+    serverContext.init(certificate.keyManagerFactory.getKeyManagers, null, null)
+    val serverSocket = serverContext.getServerSocketFactory.createServerSocket(0, -1, localhost)
     val server = new Thread(() => {
       while (!serverSocket.isClosed) {
         try {

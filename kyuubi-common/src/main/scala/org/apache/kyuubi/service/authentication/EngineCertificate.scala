@@ -18,13 +18,13 @@
 package org.apache.kyuubi.service.authentication
 
 import java.io.ByteArrayInputStream
-import java.net.{InetAddress, ServerSocket, Socket}
+import java.net.Socket
 import java.nio.charset.StandardCharsets.US_ASCII
 import java.security.{KeyPair, KeyPairGenerator, KeyStore, MessageDigest, Signature}
 import java.security.cert.{Certificate, CertificateException, CertificateFactory, X509Certificate}
 import java.security.spec.ECGenParameterSpec
 import java.util.Base64
-import javax.net.ssl.{KeyManagerFactory, SSLContext, SSLEngine, TrustManager, X509ExtendedTrustManager}
+import javax.net.ssl.{KeyManagerFactory, SSLEngine, TrustManager, X509ExtendedTrustManager}
 
 /**
  * The self-signed certificate an engine serves TLS with. The private key never leaves the engine
@@ -33,16 +33,11 @@ import javax.net.ssl.{KeyManagerFactory, SSLContext, SSLEngine, TrustManager, X5
  */
 class EngineCertificate private (
     val keyManagerFactory: KeyManagerFactory,
-    val fingerprint: String) {
-
-  def createServerSocket(port: Int, address: InetAddress): ServerSocket = {
-    val context = SSLContext.getInstance("TLS")
-    context.init(keyManagerFactory.getKeyManagers, null, null)
-    context.getServerSocketFactory.createServerSocket(port, -1, address)
-  }
-}
+    val fingerprint: String)
 
 object EngineCertificate {
+
+  val NOT_PUBLISHED_MESSAGE = "The engine certificate is not the one published in service discovery"
 
   def generate(): EngineCertificate = {
     val generator = KeyPairGenerator.getInstance("EC")
@@ -112,8 +107,7 @@ object EngineCertificate {
 
     private def check(chain: Array[X509Certificate]): Unit = {
       if (fingerprintOf(chain.head) != fingerprint) {
-        throw new CertificateException(
-          "The engine certificate is not the one published in service discovery")
+        throw new CertificateException(NOT_PUBLISHED_MESSAGE)
       }
     }
 

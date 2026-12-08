@@ -25,13 +25,11 @@ import javax.net.ssl.{KeyManagerFactory, SSLServerSocket}
 
 import org.apache.kyuubi.{KyuubiException, Logging}
 import org.apache.kyuubi.config.KyuubiConf
-import org.apache.kyuubi.config.KyuubiReservedKeys.KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT
-import org.apache.kyuubi.service.authentication.EngineCertificate
 import org.apache.kyuubi.shaded.hive.service.rpc.thrift._
 import org.apache.kyuubi.shaded.thrift.protocol.TBinaryProtocol
 import org.apache.kyuubi.shaded.thrift.server.{TServer, TThreadPoolServer}
 import org.apache.kyuubi.shaded.thrift.transport.{TServerSocket, TSocket, TSSLTransportFactory}
-import org.apache.kyuubi.util.{KyuubiHadoopUtils, NamedThreadFactory}
+import org.apache.kyuubi.util.{EngineSslServerMaterial, EngineSslUtils, KyuubiHadoopUtils, NamedThreadFactory}
 
 /**
  * Apache Thrift based hive service rpc
@@ -59,13 +57,17 @@ abstract class TBinaryFrontendService(name: String)
   protected var keyStorePassword: Option[String] = None
   protected var keyStoreType: Option[String] = None
 
-  /** The certificate of the engine if it serves TLS, the Kyuubi server has its own SSL settings. */
-  lazy val engineCertificate: Option[EngineCertificate] =
-    if (!isServer() && conf.get(ENGINE_SSL_ENABLED)) Some(EngineCertificate.generate()) else None
+  /**
+   * The key material of the TLS listener of an engine frontend, None to listen in plaintext.
+   * Only engine types that support `kyuubi.engine.ssl.enabled` override it, so the others stay
+   * plaintext whatever their configuration says. The Kyuubi server side never uses it.
+   */
+  protected def engineSslMaterial: Option[EngineSslServerMaterial] = None
 
-  override def attributes: Map[String, String] =
-    super.attributes ++
-      engineCertificate.map(KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT -> _.fingerprint)
+  @volatile private var _engineSslEnabled = false
+
+  /** Whether this engine frontend listens with TLS. */
+  def engineSslEnabled: Boolean = _engineSslEnabled
 
   // Removed OOM hook since Kyuubi #1800 to respect the hive server2 #2383
 
@@ -85,7 +87,7 @@ abstract class TBinaryFrontendService(name: String)
       val transFactory = authFactory.getTTransportFactory
       val tProcFactory = authFactory.getTProcessorFactory(this)
       val tServerSocket =
-        // only enable ssl for server side
+        // the frontend ssl settings only apply to the server side, engines use engine ssl
         if (isServer() && conf.get(FRONTEND_THRIFT_BINARY_SSL_ENABLED)) {
           keyStorePath = conf.get(FRONTEND_SSL_KEYSTORE_PATH)
           keyStorePassword = KyuubiHadoopUtils.getPassword(conf, FRONTEND_SSL_KEYSTORE_PASSWORD)
@@ -110,10 +112,16 @@ abstract class TBinaryFrontendService(name: String)
             keyStoreAlgorithm,
             disallowedSslProtocols,
             includeCipherSuites)
+        } else if (!isServer()) {
+          engineSslMaterial match {
+            case Some(material) =>
+              val sslServerSocket = EngineSslUtils.newServerSocket(material, portNum, serverAddr)
+              _engineSslEnabled = true
+              sslServerSocket
+            case None => new TServerSocket(new ServerSocket(portNum, -1, serverAddr))
+          }
         } else {
-          new TServerSocket(engineCertificate
-            .map(_.createServerSocket(portNum, serverAddr))
-            .getOrElse(new ServerSocket(portNum, -1, serverAddr)))
+          new TServerSocket(new ServerSocket(portNum, -1, serverAddr))
         }
       _actualPort = tServerSocket.getServerSocket.getLocalPort
       val maxMessageSize = conf.get(FRONTEND_THRIFT_MAX_MESSAGE_SIZE)

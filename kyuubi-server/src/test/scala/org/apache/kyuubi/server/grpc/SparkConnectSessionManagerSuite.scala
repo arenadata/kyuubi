@@ -36,6 +36,7 @@ import org.apache.kyuubi.engine.EngineRef
 import org.apache.kyuubi.service.BackendService
 import org.apache.kyuubi.session.{KyuubiSessionImpl, KyuubiSessionManager, Session, SessionHandle}
 import org.apache.kyuubi.session.SessionManager
+import org.apache.kyuubi.util.EngineSslClientContext
 
 class SparkConnectSessionManagerSuite extends KyuubiFunSuite with MockitoSugar {
 
@@ -45,7 +46,7 @@ class SparkConnectSessionManagerSuite extends KyuubiFunSuite with MockitoSugar {
     new SparkConnectSessionManager(backendService) {
       override protected def buildChannel(
           connectUrl: String,
-          certificateFingerprint: Option[String]): ManagedChannel = channel
+          ssl: Option[EngineSslClientContext]): ManagedChannel = channel
     }
 
   /** Open a session via getOrOpen with mocked dependencies. */
@@ -209,7 +210,7 @@ class SparkConnectSessionManagerSuite extends KyuubiFunSuite with MockitoSugar {
     val manager = new SparkConnectSessionManager(backendService) {
       override protected def buildChannel(
           connectUrl: String,
-          certificateFingerprint: Option[String]): ManagedChannel = {
+          ssl: Option[EngineSslClientContext]): ManagedChannel = {
         callCount += 1
         if (callCount == 1) ch1 else ch2
       }
@@ -230,7 +231,9 @@ class SparkConnectSessionManagerSuite extends KyuubiFunSuite with MockitoSugar {
     val ch2 = mock[ManagedChannel]
     var callCount = 0
     val manager = new SparkConnectSessionManager(backendService) {
-      override protected def buildChannel(connectUrl: String): ManagedChannel = {
+      override protected def buildChannel(
+          connectUrl: String,
+          ssl: Option[EngineSslClientContext]): ManagedChannel = {
         callCount += 1
         if (callCount == 1) ch1 else ch2
       }
