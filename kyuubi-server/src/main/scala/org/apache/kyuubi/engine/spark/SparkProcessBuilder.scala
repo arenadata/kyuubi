@@ -575,5 +575,6 @@ object SparkProcessBuilder {
   // (spark-3.5.4.4-4.3.0-0-bin-3.4.3.1-4.3.0-0) or a plain Hadoop suffix
   // (spark-3.5.4.4-4.3.0-2-bin-hadoop3, spark-3.5.4.6-4.6.0-bin-hadoop3)
   final private[kyuubi] val SPARK_HOME_REGEX_ARENADATA =
-    """^spark-[34]\.\d+\.\d+\.\d+-[\d.]+(?:-\d+)?-bin-(?:[\d.]+-[\d.]+(?:-\d+)?|hadoop\d+(?:\.\d+)?)$""".r
+    ("""^spark-[34]\.\d+\.\d+\.\d+-[\d.]+(?:-\d+)?-bin-""" +
+      """(?:[\d.]+-[\d.]+(?:-\d+)?|hadoop\d+(?:\.\d+)?)$""").r
 }
