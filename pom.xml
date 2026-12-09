@@ -160,7 +160,7 @@
         <grpc.version>1.76.2</grpc.version>
         <guava.version>33.7.2-jre</guava.version>
         <guava.failureaccess.version>1.0.3</guava.failureaccess.version>
-        <hadoop.version>3.4.3.3-4.5.0-1</hadoop.version>
+        <hadoop.version>3.4.3.3-4.5.0-2</hadoop.version>
         <hikaricp.version>4.0.3</hikaricp.version>
         <fliptables.verion>1.1.1</fliptables.verion>
         <hive.version>4.3.0.3-4.5.0-1</hive.version>
