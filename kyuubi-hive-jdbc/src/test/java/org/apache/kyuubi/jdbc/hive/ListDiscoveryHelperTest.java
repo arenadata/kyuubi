@@ -36,7 +36,9 @@ public class ListDiscoveryHelperTest {
     JdbcConnectionParams p = Utils.parseURL(URI, new Properties());
     String hostPort = p.getHost() + ":" + p.getPort();
     assertTrue(
-        hostPort, hostPort.equals("10.1.0.1:30009") || hostPort.equals("10.1.0.2:30010")
+        hostPort,
+        hostPort.equals("10.1.0.1:30009")
+            || hostPort.equals("10.1.0.2:30010")
             || p.getHost().contains("::1") && p.getPort() == 30011);
     assertFalse(p.getJdbcUriString().contains(","));
     assertTrue(p.getJdbcUriString().contains(":" + p.getPort()));

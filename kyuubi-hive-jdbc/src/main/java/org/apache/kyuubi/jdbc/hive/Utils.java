@@ -254,8 +254,7 @@ public class Utils {
     }
     connParams.setSuppliedURLAuthority(authorityFromClientJdbcURL);
     // Not String.replaceFirst: the authority is not a regex ("[::1]:10009" is a character class)
-    int authorityStart =
-        uri.indexOf(authorityFromClientJdbcURL, getMatchedUrlPrefix(uri).length());
+    int authorityStart = uri.indexOf(authorityFromClientJdbcURL, getMatchedUrlPrefix(uri).length());
     uri =
         uri.substring(0, authorityStart)
             + dummyAuthorityString
