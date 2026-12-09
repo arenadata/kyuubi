@@ -220,7 +220,7 @@
           DO NOT forget to change the following properties when change the minor version of Spark:
           `delta.version`, `delta.artifact`, `maven.plugin.scalatest.exclude.tags`
           -->
-        <spark.version>3.5.4.6-4.5.0-2</spark.version>
+        <spark.version>3.5.4.6-4.6.0</spark.version>
         <spark.binary.version>3.5</spark.binary.version>
         <!--
           Spark version marker embedded in the artifactId of the Spark-specific extensions.
@@ -2097,10 +2097,11 @@
                 <module>extensions/spark/kyuubi-spark-connector-hive</module>
             </modules>
             <properties>
-                <spark.version>3.5.4.6-4.5.0-2</spark.version>
+                <spark.version>3.5.4.6-4.6.0</spark.version>
                 <spark.binary.version>3.5</spark.binary.version>
                 <delta.version>3.3.1</delta.version>
-                <spark.archive.mirror>https://github.com/arenadata/spark/releases/download/v${spark.version}</spark.archive.mirror>
+                <!-- <spark.archive.mirror>https://github.com/arenadata/spark/releases/download/v${spark.version}</spark.archive.mirror> -->
+                <spark.archive.mirror>https://maven.arenadata.io/arenadata/org/apache/spark/spark/${spark.version}</spark.archive.mirror>
                 <spark.archive.name>spark-${spark.version}-bin-hadoop3.tgz</spark.archive.name>
                 <delta.artifact>delta-spark_${scala.binary.version}</delta.artifact>
                 <maven.plugin.scalatest.exclude.tags>org.scalatest.tags.Slow</maven.plugin.scalatest.exclude.tags>
@@ -2167,7 +2168,7 @@
                 <scala.version>2.13.18</scala.version>
                 <maven.compiler.release>17</maven.compiler.release>
                 <enforcer.maxJdkVersion>17</enforcer.maxJdkVersion>
-                <spark.version>4.2.0.3-4.5.0-2</spark.version>
+                <spark.version>4.2.0.3-4.6.0</spark.version>
                 <!-- Spark 4.2 bundles Jetty 12 (Jakarta EE10), which needs ServletConnection
                      (added in Servlet 6.0); the default 5.0.0 lacks it, causing
                      NoClassDefFoundError at runtime for any embedded Spark UI handler. -->
@@ -2184,7 +2185,8 @@
                            paimon-spark-3.5 contains Scala 2.12 classes cause conflicts with Scala 2.13 -->
                 <paimon.artifact>paimon-common</paimon.artifact>
                 <maven.plugin.scalatest.exclude.tags>org.scalatest.tags.Slow,org.apache.kyuubi.tags.DeltaTest,org.apache.kyuubi.tags.IcebergTest,org.apache.kyuubi.tags.PaimonTest,org.apache.kyuubi.tags.HudiTest</maven.plugin.scalatest.exclude.tags>
-                <spark.archive.mirror>https://github.com/arenadata/spark/releases/download/v${spark.version}</spark.archive.mirror>
+                <!-- <spark.archive.mirror>https://github.com/arenadata/spark/releases/download/v${spark.version}</spark.archive.mirror> -->
+                <spark.archive.mirror>https://maven.arenadata.io/arenadata/org/apache/spark/spark/${spark.version}</spark.archive.mirror>
                 <spark.archive.name>spark-${spark.version}-bin-hadoop3.tgz</spark.archive.name>
             </properties>
         </profile>

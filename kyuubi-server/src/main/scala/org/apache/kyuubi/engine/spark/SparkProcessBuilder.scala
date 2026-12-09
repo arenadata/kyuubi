@@ -570,9 +570,10 @@ object SparkProcessBuilder {
   final private[kyuubi] val SPARK4_HOME_REGEX_SCALA_213 =
     """^spark-4\.\d+\.\d+(-\w*)?-bin-hadoop\d(\.\d+)?+$""".r
 
-  // Matches Arenadata custom Spark distribution naming, either with a versioned Hadoop build
+  // Matches Arenadata custom Spark distribution naming, with or without a build number after
+  // the platform version, either with a versioned Hadoop build
   // (spark-3.5.4.4-4.3.0-0-bin-3.4.3.1-4.3.0-0) or a plain Hadoop suffix
-  // (spark-3.5.4.4-4.3.0-2-bin-hadoop3, spark-4.2.0.1-4.3.0-2-bin-hadoop3)
+  // (spark-3.5.4.4-4.3.0-2-bin-hadoop3, spark-3.5.4.6-4.6.0-bin-hadoop3)
   final private[kyuubi] val SPARK_HOME_REGEX_ARENADATA =
-    """^spark-[34]\.\d+\.\d+\.\d+-[\d.]+-\d+-bin-(?:[\d.]+-[\d.]+-\d+|hadoop\d+(?:\.\d+)?)$""".r
+    """^spark-[34]\.\d+\.\d+\.\d+-[\d.]+(?:-\d+)?-bin-(?:[\d.]+-[\d.]+(?:-\d+)?|hadoop\d+(?:\.\d+)?)$""".r
 }
