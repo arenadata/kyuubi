@@ -66,11 +66,15 @@ class KyuubiSessionImpl(
       normalizedConf)
 
   /**
-   * The client's session settings without [[KyuubiSessionImpl.SERVER_ONLY_CONF_KEYS]]: those
-   * come only from the server configuration (defaults, user defaults, engine profiles).
+   * The client's session settings without [[KyuubiSessionImpl.SERVER_ONLY_CONF_KEYS]] (and,
+   * for JDBC sessions, [[KyuubiSessionImpl.JDBC_SERVER_ONLY_CONF_KEYS]]): those come only
+   * from the server configuration (defaults, user defaults, engine profiles).
    */
   private val clientConf: Map[String, String] = {
-    val (dropped, kept) = KyuubiSessionImpl.partitionServerOnly(normalizedConf)
+    val jdbcEngine = normalizedConf
+      .get(ENGINE_TYPE.key)
+      .exists(_.trim.equalsIgnoreCase("JDBC"))
+    val (dropped, kept) = KyuubiSessionImpl.partitionServerOnly(normalizedConf, jdbcEngine)
     if (dropped.nonEmpty) {
       warn(s"Ignoring server-only session settings sent by $user: ${dropped.keys.mkString(", ")}")
     }
@@ -376,15 +380,57 @@ object KyuubiSessionImpl {
 
   /**
    * Session settings a client must not choose because they decide which identity the engine
-   * uses: with Impala impersonation off, the JDBC engine runs the session in Impala as the
-   * Kyuubi service user.
+   * uses, or which backend it talks to: with impersonation off, the JDBC engine runs the
+   * session in the backend as the Kyuubi service user (Impala delegation, StarRocks EXECUTE
+   * AS); the connection settings select that backend and its credentials, and reach the
+   * engine process before any session-level check.
    */
-  val SERVER_ONLY_CONF_KEYS: Set[String] = Set(ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED.key)
+  /**
+   * Settings only the server may choose for ANY engine: they shape the child-process
+   * engine's own identity and frontend authentication, so a client choosing them would
+   * inject an identity or open the engine port.
+   */
+  val SERVER_ONLY_CONF_KEYS: Set[String] = Set(
+    "kyuubi.engine.principal",
+    "kyuubi.engine.keytab",
+    "kyuubi.engine.security.enabled")
 
-  /** (server-only settings, the rest) of a client session configuration. */
+  /**
+   * JDBC-engine settings a client must not choose (the connection URL/account, the driver,
+   * the impersonation switches are the engine operator's business). Dropped only when the
+   * session actually resolves to the JDBC engine, so the documented client-facing behavior
+   * of the other engines (e.g. `kyuubi.engine.jdbc.session.initialize.sql` on PostgreSQL or
+   * `kyuubi.engineEnv.*` on Spark) stays intact; the JDBC engine keeps its own second gate
+   * in `checkNoForbiddenSessionConf` for configurations that reach it by other paths.
+   */
+  val JDBC_SERVER_ONLY_CONF_KEYS: Set[String] = Set(
+    ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED.key,
+    ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED.key,
+    "kyuubi.engine.jdbc.driver.class",
+    "kyuubi.engine.jdbc.dialect",
+    "kyuubi.engine.jdbc.type",
+    "kyuubi.engine.jdbc.initialize.sql",
+    "kyuubi.engine.jdbc.session.initialize.sql",
+    "kyuubi.engine.jdbc.java.options",
+    "kyuubi.engine.jdbc.extra.classpath",
+    "kyuubi.engine.jdbc.memory")
+
+  /** JDBC connection settings, a whole family; matched lowercase. */
+  val JDBC_SERVER_ONLY_CONF_PREFIXES: Set[String] = Set(
+    "kyuubi.engine.jdbc.connection.")
+
+  /**
+   * (server-only settings, the rest) of a client session configuration; the JDBC family is
+   * dropped only when `jdbcEngine` is set (the session resolves to the JDBC engine).
+   */
   private[session] def partitionServerOnly(
-      conf: Map[String, String]): (Map[String, String], Map[String, String]) =
+      conf: Map[String, String],
+      jdbcEngine: Boolean): (Map[String, String], Map[String, String]) =
     conf.partition { case (key, _) =>
-      SERVER_ONLY_CONF_KEYS.exists(_.equalsIgnoreCase(key.trim))
+      val trimmed = key.trim.toLowerCase(java.util.Locale.ROOT)
+      SERVER_ONLY_CONF_KEYS.exists(_.equalsIgnoreCase(trimmed)) ||
+      (jdbcEngine &&
+        (JDBC_SERVER_ONLY_CONF_KEYS.exists(_.equalsIgnoreCase(trimmed)) ||
+          JDBC_SERVER_ONLY_CONF_PREFIXES.exists(trimmed.startsWith)))
     }
 }

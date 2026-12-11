@@ -41,6 +41,19 @@ abstract class JdbcConnectionProvider extends SupportServiceLoader with Logging 
    */
   protected def connectionProperties(kyuubiConf: KyuubiConf): Map[String, String] = Map.empty
 
+  /**
+   * Whether this provider runs each session as the Kyuubi session user when session
+   * impersonation is enabled for it (e.g. the StarRocks provider with its EXECUTE AS switch).
+   * With impersonation enabled, a provider without this capability must not be picked
+   * implicitly: sessions would silently run as the engine's own account.
+   */
+  def supportsSessionImpersonation: Boolean = false
+
+  /**
+   * The connection hook providers override. The contract stays one-arg: engine startup and
+   * client sessions both land here, and a provider that must treat the startup differently
+   * mixes in [[BootstrapConnectionProvider]] instead of widening this signature.
+   */
   def getConnection(kyuubiConf: KyuubiConf): Connection = {
     val properties = new Properties()
     val url = kyuubiConf.get(ENGINE_JDBC_CONNECTION_URL).get
@@ -65,9 +78,45 @@ abstract class JdbcConnectionProvider extends SupportServiceLoader with Logging 
       properties.setProperty(tuple(0), tuple(1))
     }
     connectionProperties(kyuubiConf).foreach { case (k, v) => properties.setProperty(k, v) }
-    info(s"Starting to get connection to $url")
+    info(s"Starting to get connection to ${JdbcConnectionProvider.redactedUrl(url)}")
     val connection = DriverManager.getConnection(url, properties)
-    info(s"Got the connection to $url")
+    info(s"Got the connection to ${JdbcConnectionProvider.redactedUrl(url)}")
     connection
+  }
+}
+
+object JdbcConnectionProvider {
+
+  /**
+   * The URL is logged before and after connecting, and some allowed TLS options carry
+   * credentials (truststore passwords); values of any *password parameter are masked so
+   * they never reach the logs. The parameter name is decoded before the check, matching
+   * the validator: a valid %-encoded parameter name must not escape the mask.
+   */
+  private[connection] def redactedUrl(url: String): String = {
+    val query = url.indexOf('?')
+    if (query < 0) {
+      url
+    } else {
+      url.substring(0, query + 1) + url.substring(query + 1).split("&").map { pair =>
+        val eq = pair.indexOf('=')
+        if (eq > 0) {
+          val rawName = pair.substring(0, eq)
+          val name =
+            try {
+              java.net.URLDecoder.decode(rawName, java.nio.charset.StandardCharsets.UTF_8)
+            } catch {
+              case _: IllegalArgumentException => rawName
+            }
+          if (name.toLowerCase(java.util.Locale.ROOT).contains("password")) {
+            s"$rawName=***"
+          } else {
+            pair
+          }
+        } else {
+          pair
+        }
+      }.mkString("&")
+    }
   }
 }
