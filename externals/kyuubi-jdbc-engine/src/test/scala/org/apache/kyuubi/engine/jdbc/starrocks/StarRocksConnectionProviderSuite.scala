@@ -143,6 +143,42 @@ class StarRocksConnectionProviderSuite extends KyuubiFunSuite {
     assert((new StarRocksConnectionProvider).supportsSessionImpersonation)
   }
 
+  test("the MariaDB URL scheme passes validation") {
+    Seq(
+      "jdbc:mariadb://fe:9030/db",
+      "jdbc:mariadb://fe:9030/db?useSSL=false").foreach { url =>
+      StarRocksConnectionProvider.validateConnectionOptions(url, Seq.empty, Some("starrocks"))
+    }
+    val e = intercept[KyuubiSQLException](
+      StarRocksConnectionProvider.validateConnectionOptions(
+        "jdbc:oracle://fe:1521/db",
+        Seq.empty,
+        Some("starrocks")))
+    assert(e.getMessage.contains("must start with"))
+  }
+
+  test("a MariaDB URL requires the explicit StarRocks dialect") {
+    // URL-based dialect resolution would yield "mariadb", which the registry has no entry
+    // for: the engine would start and only fail at the first statement
+    Seq(None, Some("mariadb"), Some("mysql")).foreach { dialect =>
+      val e = intercept[KyuubiSQLException](
+        StarRocksConnectionProvider.validateConnectionOptions(
+          "jdbc:mariadb://fe:9030/db",
+          Seq.empty,
+          dialect))
+      assert(e.getMessage.contains("kyuubi.engine.jdbc.type=starrocks"), dialect)
+    }
+    StarRocksConnectionProvider.validateConnectionOptions(
+      "jdbc:mariadb://fe:9030/db",
+      Seq.empty,
+      Some("starrocks"))
+    // a mysql:// URL resolves to the existing mysql dialect, no explicit type needed
+    StarRocksConnectionProvider.validateConnectionOptions(
+      "jdbc:mysql://fe:9030/db",
+      Seq.empty,
+      Some("mysql"))
+  }
+
   test("connection options on the allow-list pass validation") {
     Seq(
       "jdbc:mysql://fe:9030",

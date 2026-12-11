@@ -37,6 +37,15 @@ class StarRocksConnectionProvider
   override def supportsSessionImpersonation: Boolean = true
 
   /**
+   * StarRocks speaks the MySQL protocol; both drivers work. The MariaDB driver is the one
+   * that implements the MariaDB auth_gssapi_client dialect StarRocks uses for Kerberos
+   * authentication, so a Kerberos-authenticated FE is reached through it.
+   */
+  override def canHandle(providerClass: String): Boolean =
+    StarRocksConnectionProvider.SUPPORTED_DRIVERS.exists(_.equalsIgnoreCase(providerClass))
+
+
+  /**
    * Direct public SPI calls land here: they are session connections, so they take the full
    * impersonation path (fail-closed when no session user), not the base implementation.
    */
@@ -109,7 +118,7 @@ object StarRocksConnectionProvider extends Logging {
     "com.mysql.cj.jdbc.Driver",
     "org.mariadb.jdbc.Driver")
 
-  private val SUPPORTED_URL_SCHEMES: Seq[String] = Seq("jdbc:mysql://")
+  private val SUPPORTED_URL_SCHEMES: Seq[String] = Seq("jdbc:mysql://", "jdbc:mariadb://")
 
   private val USER_NAME_PATTERN: Pattern = Pattern.compile("[A-Za-z0-9_.-]+")
 
