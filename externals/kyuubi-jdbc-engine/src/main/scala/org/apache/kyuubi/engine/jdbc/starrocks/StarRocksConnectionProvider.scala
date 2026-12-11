@@ -34,6 +34,14 @@ class StarRocksConnectionProvider extends MySQL8ConnectionProvider {
   override def supportsSessionImpersonation: Boolean = true
 
   /**
+   * StarRocks speaks the MySQL protocol; both drivers work. The MariaDB driver is the one
+   * that implements the MariaDB auth_gssapi_client dialect StarRocks uses for Kerberos
+   * authentication, so a Kerberos-authenticated FE is reached through it.
+   */
+  override def canHandle(providerClass: String): Boolean =
+    StarRocksConnectionProvider.SUPPORTED_DRIVERS.exists(_.equalsIgnoreCase(providerClass))
+
+  /**
    * Direct public SPI calls land here: they are session connections, so they take the full
    * impersonation path (fail-closed when no session user), not the base implementation.
    */
@@ -92,6 +100,12 @@ object StarRocksConnectionProvider extends Logging {
    * authenticated short name can contain are accepted; a name carrying a realm or host part
    * (StarRocks does not accept them in a user identity) is rejected before any SQL is built.
    */
+  val SUPPORTED_DRIVERS: Set[String] = Set(
+    "com.mysql.cj.jdbc.Driver",
+    "org.mariadb.jdbc.Driver")
+
+  private val SUPPORTED_URL_SCHEMES: Seq[String] = Seq("jdbc:mysql://", "jdbc:mariadb://")
+
   private val USER_NAME_PATTERN: Pattern = Pattern.compile("[A-Za-z0-9_.-]+")
 
   /**
@@ -147,9 +161,10 @@ object StarRocksConnectionProvider extends Logging {
 
   private[jdbc] def validateConnectionOptions(url: String, properties: Seq[String]): Unit = {
     val lower = url.toLowerCase(Locale.ROOT)
-    val prefix = "jdbc:mysql://"
-    if (!lower.startsWith(prefix)) {
-      throw KyuubiSQLException(s"StarRocks connection URL must start with $prefix")
+    val prefix = SUPPORTED_URL_SCHEMES.find(lower.startsWith).getOrElse {
+      throw KyuubiSQLException(
+        s"StarRocks connection URL must start with one of " +
+          s"${SUPPORTED_URL_SCHEMES.mkString("[", ", ", "]")}")
     }
     val authority = {
       val rest = url.substring(prefix.length)

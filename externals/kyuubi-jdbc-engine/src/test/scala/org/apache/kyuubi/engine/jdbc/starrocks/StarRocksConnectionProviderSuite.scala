@@ -143,6 +143,17 @@ class StarRocksConnectionProviderSuite extends KyuubiFunSuite {
     assert((new StarRocksConnectionProvider).supportsSessionImpersonation)
   }
 
+  test("the MariaDB URL scheme passes validation") {
+    Seq(
+      "jdbc:mariadb://fe:9030/db",
+      "jdbc:mariadb://fe:9030/db?useSSL=false").foreach { url =>
+      StarRocksConnectionProvider.validateConnectionOptions(url, Seq.empty)
+    }
+    val e = intercept[KyuubiSQLException](
+      StarRocksConnectionProvider.validateConnectionOptions("jdbc:oracle://fe:1521/db", Seq.empty))
+    assert(e.getMessage.contains("must start with"))
+  }
+
   test("connection options on the allow-list pass validation") {
     Seq(
       "jdbc:mysql://fe:9030",
