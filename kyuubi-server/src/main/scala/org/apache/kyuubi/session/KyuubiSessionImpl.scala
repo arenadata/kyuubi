@@ -376,15 +376,38 @@ object KyuubiSessionImpl {
 
   /**
    * Session settings a client must not choose because they decide which identity the engine
-   * uses: with Impala impersonation off, the JDBC engine runs the session in Impala as the
-   * Kyuubi service user.
+   * uses, or which backend it talks to: with impersonation off, the JDBC engine runs the
+   * session in the backend as the Kyuubi service user (Impala delegation, StarRocks EXECUTE
+   * AS); the connection settings select that backend and its credentials, and reach the
+   * engine process before any session-level check.
    */
-  val SERVER_ONLY_CONF_KEYS: Set[String] = Set(ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED.key)
+  val SERVER_ONLY_CONF_KEYS: Set[String] = Set(
+    ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED.key,
+    ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED.key,
+    // the engine's own kerberos identity: these drive the child-process engine's UGI
+    // login, so a client choosing them would inject an attacker-picked identity
+    "kyuubi.engine.principal",
+    "kyuubi.engine.keytab",
+    "kyuubi.engine.jdbc.driver.class",
+    "kyuubi.engine.jdbc.dialect",
+    "kyuubi.engine.jdbc.type",
+    "kyuubi.engine.jdbc.initialize.sql",
+    "kyuubi.engine.jdbc.session.initialize.sql",
+    "kyuubi.engine.jdbc.java.options",
+    "kyuubi.engine.jdbc.extra.classpath",
+    "kyuubi.engine.jdbc.memory")
+
+  /** Whole families of settings only the server may choose; matched lowercase. */
+  val SERVER_ONLY_CONF_PREFIXES: Set[String] = Set(
+    "kyuubi.engine.jdbc.connection.",
+    "kyuubi.engineenv.")
 
   /** (server-only settings, the rest) of a client session configuration. */
   private[session] def partitionServerOnly(
       conf: Map[String, String]): (Map[String, String], Map[String, String]) =
     conf.partition { case (key, _) =>
-      SERVER_ONLY_CONF_KEYS.exists(_.equalsIgnoreCase(key.trim))
+      val trimmed = key.trim.toLowerCase(java.util.Locale.ROOT)
+      SERVER_ONLY_CONF_KEYS.exists(_.equalsIgnoreCase(trimmed)) ||
+      SERVER_ONLY_CONF_PREFIXES.exists(trimmed.startsWith)
     }
 }

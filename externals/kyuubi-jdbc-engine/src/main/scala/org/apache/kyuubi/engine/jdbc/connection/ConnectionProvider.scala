@@ -20,7 +20,7 @@ import java.sql.{Connection, Driver, DriverManager}
 
 import org.apache.kyuubi.Logging
 import org.apache.kyuubi.config.KyuubiConf
-import org.apache.kyuubi.config.KyuubiConf.{ENGINE_JDBC_CONNECTION_PROVIDER, ENGINE_JDBC_CONNECTION_URL, ENGINE_JDBC_DRIVER_CLASS}
+import org.apache.kyuubi.config.KyuubiConf.{ENGINE_JDBC_CONNECTION_PROVIDER, ENGINE_JDBC_CONNECTION_URL, ENGINE_JDBC_DRIVER_CLASS, ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED}
 import org.apache.kyuubi.util.reflect.DynClasses
 import org.apache.kyuubi.util.reflect.ReflectUtils._
 
@@ -37,13 +37,24 @@ abstract class AbstractConnectionProvider extends Logging {
     driverClass.getCanonicalName
   }
 
-  def create(kyuubiConf: KyuubiConf): Connection = {
+  def create(kyuubiConf: KyuubiConf): Connection = create(kyuubiConf, bootstrap = false)
+
+  /** @param bootstrap see [[JdbcConnectionProvider.getConnection]] */
+  def create(kyuubiConf: KyuubiConf, bootstrap: Boolean): Connection = {
     val filteredProviders = providers.filter(_.canHandle(getDriverClass(kyuubiConf)))
     if (filteredProviders.isEmpty) {
       throw new IllegalArgumentException(
         "Empty list of JDBC connection providers for the specified driver and options")
     }
 
+    val selectedProvider = selectProvider(filteredProviders, kyuubiConf)
+    // TODO support security connection
+    selectedProvider.getConnection(kyuubiConf, bootstrap)
+  }
+
+  private[jdbc] def selectProvider(
+      filteredProviders: Seq[JdbcConnectionProvider],
+      kyuubiConf: KyuubiConf): JdbcConnectionProvider = {
     val connectionProviderName = kyuubiConf.get(ENGINE_JDBC_CONNECTION_PROVIDER)
     val selectedProvider = connectionProviderName match {
       case Some(providerName) =>
@@ -52,19 +63,38 @@ abstract class AbstractConnectionProvider extends Logging {
           throw new IllegalArgumentException(
             s"Could not find a JDBC connection provider with name '$providerName' " +
               "that can handle the specified driver and options. " +
-              s"Available providers are ${providers.mkString("[", ", ", "]")}")
+              s"Available providers are ${filteredProviders.mkString("[", ", ", "]")}")
         }
       case None =>
         // TODO
         if (filteredProviders.size != 1) {
+          if (kyuubiConf.get(ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED)) {
+            // an implicit pick among several providers would silently connect without the
+            // EXECUTE AS switch - the StarRocks one must be named explicitly
+            throw new IllegalArgumentException(
+              s"${ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED.key} is enabled, but several " +
+                s"connection providers match the driver: " +
+                s"${filteredProviders.map(_.name).mkString("[", ", ", "]")}. Set " +
+                s"${ENGINE_JDBC_CONNECTION_PROVIDER.key} to " +
+                "org.apache.kyuubi.engine.jdbc.starrocks.StarRocksConnectionProvider")
+          }
           warn("JDBC connection initiated but more than one connection provider was found. Use " +
             s"${ENGINE_JDBC_CONNECTION_PROVIDER.key} option to select a specific provider. " +
             s"Found active providers ${filteredProviders.mkString("[", ", ", "]")}")
         }
         filteredProviders.head
     }
-    // TODO support security connection
-    selectedProvider.getConnection(kyuubiConf)
+    if (kyuubiConf.get(ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED) &&
+      !selectedProvider.supportsSessionImpersonation) {
+      // a provider without the switch would silently run sessions as the engine's own account
+      throw new IllegalArgumentException(
+        s"${ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED.key} is enabled, but the selected " +
+          s"provider ${selectedProvider.name} does not run sessions as the Kyuubi session " +
+          "user; set " +
+          s"${ENGINE_JDBC_CONNECTION_PROVIDER.key} to " +
+          "org.apache.kyuubi.engine.jdbc.starrocks.StarRocksConnectionProvider")
+    }
+    selectedProvider
   }
 
   def loadProviders(): Seq[JdbcConnectionProvider] =

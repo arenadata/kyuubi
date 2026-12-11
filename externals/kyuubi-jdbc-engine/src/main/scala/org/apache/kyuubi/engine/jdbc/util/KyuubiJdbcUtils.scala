@@ -28,7 +28,9 @@ import org.apache.kyuubi.util.JdbcUtils
 object KyuubiJdbcUtils extends Logging {
 
   def initializeJdbcSession(kyuubiConf: KyuubiConf, initializationSQLs: Seq[String]): Unit = {
-    JdbcUtils.withCloseable(ConnectionProvider.create(kyuubiConf)) { connection =>
+    // the only caller is a starting engine: the connection created here belongs to the engine
+    // bootstrap, not to any client session
+    JdbcUtils.withCloseable(ConnectionProvider.create(kyuubiConf, bootstrap = true)) { connection =>
       initializeJdbcSession(kyuubiConf, connection, initializationSQLs)
     }
   }
