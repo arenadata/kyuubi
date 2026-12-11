@@ -20,6 +20,7 @@ package org.apache.kyuubi.session
 import java.util.Base64
 
 import scala.collection.JavaConverters._
+import scala.util.Try
 
 import org.apache.kyuubi.KyuubiSQLException
 import org.apache.kyuubi.client.KyuubiSyncThriftClient
@@ -27,11 +28,11 @@ import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
 import org.apache.kyuubi.config.KyuubiConf.EngineOpenOnFailure._
 import org.apache.kyuubi.config.KyuubiReservedKeys._
-import org.apache.kyuubi.engine.{EngineProfile, EngineProfileResolver, EngineRef, KyuubiApplicationManager}
+import org.apache.kyuubi.engine.{EngineProfile, EngineProfileResolver, EngineRef, EngineSslPolicy, KyuubiApplicationManager}
 import org.apache.kyuubi.events.{EventBus, KyuubiSessionEvent}
 import org.apache.kyuubi.ha.HighAvailabilityConf.HA_ENGINE_REF_ID
+import org.apache.kyuubi.ha.client.{DiscoveryClient, ServiceNodeInfo}
 import org.apache.kyuubi.ha.client.DiscoveryClientProvider._
-import org.apache.kyuubi.ha.client.ServiceNodeInfo
 import org.apache.kyuubi.operation.{Operation, OperationHandle}
 import org.apache.kyuubi.operation.log.OperationLog
 import org.apache.kyuubi.service.authentication.InternalSecurityAccessor
@@ -40,7 +41,7 @@ import org.apache.kyuubi.shaded.hive.service.rpc.thrift._
 import org.apache.kyuubi.shaded.thrift.transport.TTransportException
 import org.apache.kyuubi.sql.parser.server.KyuubiParser
 import org.apache.kyuubi.sql.plan.command.RunnableCommand
-import org.apache.kyuubi.util.SignUtils
+import org.apache.kyuubi.util.{EngineSslClientContext, EngineSslUtils, SignUtils}
 
 class KyuubiSessionImpl(
     protocol: TProtocolVersion,
@@ -139,6 +140,14 @@ class KyuubiSessionImpl(
   def client: KyuubiSyncThriftClient = _client
   def engineConnectUrl: Option[String] = Option(_client).flatMap(_.engineConnectUrl)
 
+  @volatile private var _engineSslEnabled: Boolean = false
+  private[kyuubi] def engineSslEnabled: Boolean = _engineSslEnabled
+
+  // the trust material of the connections to the engine, defined if they use TLS
+  @volatile private var _engineSslClientContext: Option[EngineSslClientContext] = None
+  private[kyuubi] def engineSslClientContext: Option[EngineSslClientContext] =
+    _engineSslClientContext
+
   @volatile private var _engineSessionHandle: SessionHandle = _
 
   @volatile private var openSessionError: Option[Throwable] = None
@@ -162,6 +171,29 @@ class KyuubiSessionImpl(
     }
   }
 
+  /**
+   * The trust material to connect to the engine at the given address, None for plaintext. An
+   * engine that created its certificate is only trusted with the fingerprint it published.
+   */
+  private def engineSslContextFor(
+      discoveryClient: DiscoveryClient,
+      hostPort: (String, Int)): Option[EngineSslClientContext] = {
+    val serverConf = sessionManager.getConf
+    if (!_engineSslEnabled) {
+      None
+    } else if (EngineSslUtils.expectsGeneratedCertificates(serverConf)) {
+      val fingerprint = engine.getServiceNode(discoveryClient, hostPort)
+        .flatMap(_.attributes.get(KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT))
+        .getOrElse(throw KyuubiSQLException(
+          s"Engine ${hostPort._1}:${hostPort._2} published no TLS certificate fingerprint in " +
+            s"service discovery, which ${ENGINE_SSL_ENABLED.key} needs without " +
+            s"${ENGINE_SSL_KEYSTORE_PATH.key} and ${ENGINE_SSL_TRUSTSTORE_PATH.key}"))
+      Some(EngineSslUtils.fingerprintClientContext(serverConf, fingerprint))
+    } else {
+      Some(sessionManager.engineSslClientContext)
+    }
+  }
+
   private[kyuubi] def openEngineSession(extraEngineLog: Option[OperationLog] = None): Unit =
     handleSessionException {
       withDiscoveryClient(sessionConf) { discoveryClient =>
@@ -171,9 +203,16 @@ class KyuubiSessionImpl(
         sessionConf.set(
           FRONTEND_PROTOCOLS.key,
           sessionManager.getConf.get(FRONTEND_PROTOCOLS).mkString(","))
+        val (engineSsl, strippedSslKeys) =
+          EngineSslPolicy.applyTo(sessionManager.getConf, sessionConf)
+        if (strippedSslKeys.nonEmpty) {
+          warn(s"Ignoring engine TLS settings for session $handle, only the Kyuubi server " +
+            s"configuration applies: ${strippedSslKeys.mkString(", ")}")
+        }
+        _engineSslEnabled = engineSsl
 
-        var openEngineSessionConf =
-          optimizedConf ++ Map(KYUUBI_SESSION_HANDLE_KEY -> handle.identifier.toString)
+        var openEngineSessionConf = EngineSslPolicy.withoutEngineSslKeys(optimizedConf) ++
+          Map(KYUUBI_SESSION_HANDLE_KEY -> handle.identifier.toString)
         if (engineCredentials.nonEmpty) {
           sessionConf.set(KYUUBI_ENGINE_CREDENTIALS_KEY, engineCredentials)
           openEngineSessionConf =
@@ -196,6 +235,7 @@ class KyuubiSessionImpl(
           EngineOpenOnFailure.withName(sessionManager.getConf.get(ENGINE_OPEN_ON_FAILURE))
         var attempt = 0
         var shouldRetry = true
+        var sslMismatchRelaunched = false
         while (attempt <= maxAttempts && shouldRetry) {
           val (host, port) = engine.getOrCreate(discoveryClient, extraEngineLog)
 
@@ -215,8 +255,15 @@ class KyuubiSessionImpl(
               } else {
                 Option(password).filter(_.nonEmpty).getOrElse("anonymous")
               }
-            engineClient =
-              KyuubiSyncThriftClient.createClient(user, passwd, host, port, sessionConf)
+            val sslContext = engineSslContextFor(discoveryClient, (host, port))
+            engineClient = KyuubiSyncThriftClient.createClient(
+              user,
+              passwd,
+              host,
+              port,
+              sessionConf,
+              sslContext)
+            _engineSslClientContext = sslContext
             _engineSessionHandle =
               engineClient.openSession(protocol, user, passwd, openEngineSessionConf)
             _client = engineClient
@@ -225,7 +272,7 @@ class KyuubiSessionImpl(
               throw KyuubiSQLException(s"KyuubiSession $handle has been closed")
             }
             logSessionInfo(s"Connected to engine [$host:$port]/[${client.engineId.getOrElse("")}]" +
-              s" with ${_engineSessionHandle}]")
+              s" with ${_engineSessionHandle}]" + (if (engineSsl) " over TLS" else ""))
             shouldRetry = false
           } catch {
             case e: TTransportException
@@ -242,16 +289,46 @@ class KyuubiSessionImpl(
               }
               shouldRetry = true
             case e: Throwable =>
-              error(
-                s"Opening engine [${engine.defaultEngineName} $host:$port]" +
-                  s" for $user session failed",
-                e)
-              openSessionError = Some(e)
-              openOnFailure match {
-                case DEREGISTER_IMMEDIATELY | DEREGISTER_AFTER_RETRY => deregisterEngine()
-                case _ =>
+              val sslMismatch =
+                if (EngineSslPolicy.supports(sessionConf.get(ENGINE_TYPE))) {
+                  Try(engine.getServiceNode(discoveryClient, (host, port)).map(_.attributes))
+                    .toOption
+                    .flatMap(EngineSslPolicy.diagnoseMismatch(
+                      engineSsl,
+                      _,
+                      s"$host:$port",
+                      EngineSslUtils.expectsGeneratedCertificates(sessionManager.getConf)))
+                } else {
+                  None
+                }
+              sslMismatch match {
+                case Some(msg) =>
+                  warn(msg, e)
+                  deregisterEngine()
+                  if (!sslMismatchRelaunched && attempt < maxAttempts && !isClosed) {
+                    sslMismatchRelaunched = true
+                    Thread.sleep(retryWait)
+                    if (isClosed) {
+                      throw KyuubiSQLException(s"KyuubiSession $handle has been closed", e)
+                    }
+                    shouldRetry = true
+                  } else {
+                    val ke = KyuubiSQLException(msg, e)
+                    openSessionError = Some(ke)
+                    throw ke
+                  }
+                case None =>
+                  error(
+                    s"Opening engine [${engine.defaultEngineName} $host:$port]" +
+                      s" for $user session failed",
+                    e)
+                  openSessionError = Some(e)
+                  openOnFailure match {
+                    case DEREGISTER_IMMEDIATELY | DEREGISTER_AFTER_RETRY => deregisterEngine()
+                    case _ =>
+                  }
+                  throw e
               }
-              throw e
           } finally {
             attempt += 1
             if ((isClosed || shouldRetry) && engineClient != null) {

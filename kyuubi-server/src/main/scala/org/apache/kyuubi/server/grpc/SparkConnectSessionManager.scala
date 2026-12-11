@@ -24,8 +24,9 @@ import scala.collection.JavaConverters._
 import scala.concurrent.duration.Duration
 import scala.util.control.NonFatal
 
-import io.grpc.ManagedChannel
-import io.grpc.ManagedChannelBuilder
+import io.grpc.{ManagedChannel, ManagedChannelBuilder}
+import io.grpc.netty.{GrpcSslContexts, NegotiationType, NettyChannelBuilder}
+import io.netty.handler.ssl.{SslContextBuilder, SslProvider}
 
 import org.apache.kyuubi.{KyuubiException, Logging}
 import org.apache.kyuubi.config.KyuubiConf.{CREDENTIALS_CHECK_INTERVAL, CREDENTIALS_PUSH_POOL_SIZE, CREDENTIALS_RENEWAL_INTERVAL, ENGINE_KEEPALIVE_ENABLED, ENGINE_PROFILE, ENGINE_SECURITY_ENABLED, FRONTEND_PROTOCOLS, FrontendProtocols, SESSION_CLOSE_ON_DISCONNECT, SESSION_IDLE_TIMEOUT}
@@ -36,7 +37,7 @@ import org.apache.kyuubi.service.BackendService
 import org.apache.kyuubi.session.{KyuubiSessionImpl, KyuubiSessionManager, SessionHandle}
 import org.apache.kyuubi.shaded.hive.service.rpc.thrift.{TGetInfoType, TProtocolVersion}
 import org.apache.kyuubi.shaded.spark.connect.proto.SparkConnectServiceGrpc
-import org.apache.kyuubi.util.ThreadUtils
+import org.apache.kyuubi.util.{EngineSslClientContext, ThreadUtils}
 
 class SparkConnectSessionManager(
     backendService: BackendService,
@@ -45,21 +46,33 @@ class SparkConnectSessionManager(
   // Bounds the retry loop for repeated open races against sessions that go stale.
   final private val MaxResolveAttempts = 3
 
-  protected def buildChannel(connectUrl: String): ManagedChannel = {
-    if (backendService.sessionManager.getConf.get(ENGINE_SECURITY_ENABLED)) {
-      ManagedChannelBuilder
-        .forTarget(connectUrl)
-        .usePlaintext()
-        .intercept(new KyuubiEngineTokenClientInterceptor)
-        .asInstanceOf[ManagedChannelBuilder[_]]
-        .build()
-    } else {
-      ManagedChannelBuilder
-        .forTarget(connectUrl)
-        .usePlaintext()
-        .asInstanceOf[ManagedChannelBuilder[_]]
-        .build()
+  /**
+   * @param ssl the trust material of the session's connections to the engine, the same as the
+   *            Thrift connection's, None for plaintext
+   */
+  protected def buildChannel(
+      connectUrl: String,
+      ssl: Option[EngineSslClientContext]): ManagedChannel = {
+    val builder: ManagedChannelBuilder[_] = ssl match {
+      case Some(ctx) =>
+        // There is no plaintext fallback. grpc-netty verifies the engine certificate against
+        // the channel authority, the host of connectUrl unless expectedHostname replaces it,
+        // unless the trust manager checks a fingerprint instead.
+        val sslContext = GrpcSslContexts.configure(SslContextBuilder.forClient(), SslProvider.JDK)
+        sslContext.trustManager(ctx.trustManagers.head)
+        if (ctx.protocols.nonEmpty) sslContext.protocols(ctx.protocols: _*)
+        if (ctx.cipherSuites.nonEmpty) sslContext.ciphers(ctx.cipherSuites.asJava)
+        val tlsBuilder = NettyChannelBuilder.forTarget(connectUrl)
+          .negotiationType(NegotiationType.TLS)
+          .sslContext(sslContext.build())
+        ctx.expectedHostname.foreach(tlsBuilder.overrideAuthority)
+        tlsBuilder
+      case None => ManagedChannelBuilder.forTarget(connectUrl).usePlaintext()
     }
+    if (backendService.sessionManager.getConf.get(ENGINE_SECURITY_ENABLED)) {
+      builder.intercept(new KyuubiEngineTokenClientInterceptor)
+    }
+    builder.build()
   }
 
   private val sessions = new ConcurrentHashMap[String, ConnectSession]()
@@ -426,7 +439,7 @@ class SparkConnectSessionManager(
       val connectUrl = kyuubiSession.engineConnectUrl.getOrElse(
         throw new KyuubiException(
           s"Engine for Connect session $sessionId did not register a Connect URL"))
-      val channel = buildChannel(connectUrl)
+      val channel = buildChannel(connectUrl, kyuubiSession.engineSslClientContext)
       val session = ConnectSession(
         sessionId,
         handle,

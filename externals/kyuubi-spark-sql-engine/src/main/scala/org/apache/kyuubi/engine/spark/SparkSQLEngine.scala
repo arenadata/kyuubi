@@ -47,7 +47,7 @@ import org.apache.kyuubi.ha.client.RetryPolicies
 import org.apache.kyuubi.service.Serverable
 import org.apache.kyuubi.service.authentication.InternalSecurityAccessor
 import org.apache.kyuubi.session.SessionHandle
-import org.apache.kyuubi.util.{JavaUtils, SignalRegister, ThreadUtils}
+import org.apache.kyuubi.util.{EngineSslServerMaterial, EngineSslUtils, JavaUtils, SignalRegister, ThreadUtils}
 import org.apache.kyuubi.util.ThreadUtils.scheduleTolerableRunnableWithFixedDelay
 
 case class SparkSQLEngine(spark: SparkSession) extends Serverable("SparkSQLEngine") {
@@ -84,10 +84,21 @@ case class SparkSQLEngine(spark: SparkSession) extends Serverable("SparkSQLEngin
       if (conf.get(ENGINE_SECURITY_ENABLED)) {
         InternalSecurityAccessor.initialize(conf, false)
       }
-      val port = SparkConnectServerHelper.start(spark)
-      val host = JavaUtils.findLocalInetAddress.getHostAddress
+      // the key material of the Thrift listener
+      val tls = SparkSQLEngine.engineSslMaterialFor(conf)
+      val port = SparkConnectServerHelper.start(spark, tls.map(_.keyManagerFactory))
+      val host =
+        if (tls.isDefined) {
+          // the host the Thrift URL advertises, so that one certificate SAN covers both channels.
+          // The Thrift frontend bound its socket in initialize.
+          val thriftUrl = frontendServices.head.connectionUrl
+          thriftUrl.substring(0, thriftUrl.lastIndexOf(':'))
+        } else {
+          JavaUtils.findLocalInetAddress.getHostAddress
+        }
       _connectUrl = Some(s"$host:$port")
-      info(s"SparkConnect server started at ${_connectUrl.get}")
+      val transport = if (tls.isDefined) " with TLS" else ""
+      info(s"SparkConnect server started at ${_connectUrl.get}$transport")
     }
     super.start()
     // Start engine self-terminating checker after all services are ready and it can be reached by
@@ -243,6 +254,17 @@ object SparkSQLEngine extends Logging {
 
   def kyuubiConf: KyuubiConf = _kyuubiConf
 
+  // Loaded in createSpark, before any SparkContext exists, for the Thrift and the Spark Connect
+  // listener.
+  @volatile private[spark] var engineSslMaterial: Option[EngineSslServerMaterial] = None
+
+  // Taken out of the configuration by setupConf and only kept until createSpark has loaded the
+  // key store. Declared before setupConf runs in this object's initializer.
+  @volatile private var pendingKeyStorePassword: Option[String] = None
+
+  private val CREDENTIAL_PROVIDER_KEY_PREFIXES =
+    Seq("hadoop.security.credential.", "hadoop.security.credstore.")
+
   var currentEngine: Option[SparkSQLEngine] = None
 
   private lazy val user = currentUser
@@ -332,6 +354,8 @@ object SparkSQLEngine extends Logging {
       kyuubiConf.set(s"kyuubi.$k", v)
     }
 
+    takeKeyStorePassword()
+
     if (logger.isDebugEnabled) {
       kyuubiConf.getAll.foreach { case (k, v) =>
         debug(s"KyuubiConf: $k = $v")
@@ -344,10 +368,67 @@ object SparkSQLEngine extends Logging {
     }
   }
 
+  // The Kyuubi server never forwards the key store password, it can only come from the engine
+  // side spark-defaults.conf. Keep it out of the configuration that is logged, posted in
+  // EngineEvent and shown in the Spark UI.
+  private def takeKeyStorePassword(): Unit = {
+    val key = ENGINE_SSL_KEYSTORE_PASSWORD.key
+    val sparkKey = s"spark.$key"
+    // a second setupConf before createSpark (tests) no longer sees the cleared properties
+    _kyuubiConf.getOption(key).foreach(password => pendingKeyStorePassword = Some(password))
+    _kyuubiConf.unset(key)
+    // SparkSession.builder reloads the system properties, see the engine credentials below
+    if (_sparkConf.contains(sparkKey)) {
+      _sparkConf.set(sparkKey, "")
+    }
+    System.clearProperty(sparkKey)
+    System.clearProperty(key)
+  }
+
+  /** The engine TLS key material when `kyuubi.engine.ssl.enabled` is true in the given conf. */
+  private[spark] def engineSslMaterialFor(conf: KyuubiConf): Option[EngineSslServerMaterial] = {
+    if (conf.get(ENGINE_SSL_ENABLED)) {
+      Some(engineSslMaterial.getOrElse(throw new IllegalStateException(
+        s"${ENGINE_SSL_ENABLED.key} is true, but the engine TLS key material was not loaded")))
+    } else {
+      None
+    }
+  }
+
+  private def loadEngineSslMaterial(): Unit = {
+    val password = pendingKeyStorePassword
+    pendingKeyStorePassword = None
+    engineSslMaterial = None
+    if (kyuubiConf.get(ENGINE_SSL_ENABLED)) {
+      val resolveConf = kyuubiConf.clone
+      password.foreach(resolveConf.set(ENGINE_SSL_KEYSTORE_PASSWORD.key, _))
+      // The credential provider path the Kyuubi server forwards reaches the engine as a
+      // spark.hadoop.* setting, which KyuubiHadoopUtils.getPassword does not read. Only this
+      // lookup sees it, other engine side password lookups are unchanged.
+      _sparkConf.getAllWithPrefix("spark.hadoop.").foreach { case (k, v) =>
+        if (CREDENTIAL_PROVIDER_KEY_PREFIXES.exists(k.startsWith) &&
+          resolveConf.getOption(k).isEmpty) {
+          resolveConf.set(k, v)
+        }
+      }
+      val material = EngineSslUtils.loadServerMaterial(resolveConf)
+      engineSslMaterial = Some(material)
+      if (material.certificateFingerprint.isDefined) {
+        info("Created the engine TLS certificate")
+      } else {
+        info(s"Loaded the engine TLS key store ${kyuubiConf.get(ENGINE_SSL_KEYSTORE_PATH).orNull}")
+      }
+    }
+  }
+
   def createSpark(): SparkSession = {
     val engineCredentials = kyuubiConf.getOption(KyuubiReservedKeys.KYUUBI_ENGINE_CREDENTIALS_KEY)
     kyuubiConf.unset(KyuubiReservedKeys.KYUUBI_ENGINE_CREDENTIALS_KEY)
     _sparkConf.set(s"spark.${KyuubiReservedKeys.KYUUBI_ENGINE_CREDENTIALS_KEY}", "")
+
+    // before any SparkContext exists, so that a bad key store stops the engine early, with a
+    // message that names the key to fix
+    loadEngineSslMaterial()
 
     val session = SparkSession.builder.config(_sparkConf).getOrCreate
 
