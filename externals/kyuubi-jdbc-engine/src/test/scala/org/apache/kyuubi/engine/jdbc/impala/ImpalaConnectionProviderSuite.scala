@@ -69,4 +69,16 @@ class ImpalaConnectionProviderSuite extends KyuubiFunSuite {
       .set(ENGINE_JDBC_CONNECTION_PROPERTIES, Seq("fetchSize=100"))
       .set(ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED, true))
   }
+
+  test("the public one-arg getConnection rejects explicit delegation settings") {
+    val provider = new ImpalaConnectionProvider
+    Seq(
+      KyuubiConf(false).set(ENGINE_JDBC_CONNECTION_URL, s"$url;impala.doas.user=admin"),
+      KyuubiConf(false)
+        .set(ENGINE_JDBC_CONNECTION_URL, url)
+        .set(ENGINE_JDBC_CONNECTION_PROPERTIES, Seq("impala.doas.user=admin"))).foreach { conf =>
+      val e = intercept[KyuubiSQLException](provider.getConnection(conf))
+      assert(e.getMessage.contains(IMPALA_DOAS_USER))
+    }
+  }
 }

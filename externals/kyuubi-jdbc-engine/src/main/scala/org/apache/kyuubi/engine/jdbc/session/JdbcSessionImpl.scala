@@ -25,6 +25,7 @@ import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
 import org.apache.kyuubi.config.KyuubiReservedKeys.{KYUUBI_SESSION_HANDLE_KEY, KYUUBI_SESSION_USER_KEY}
 import org.apache.kyuubi.engine.jdbc.connection.ConnectionProvider
+import org.apache.kyuubi.engine.jdbc.starrocks.StarRocksConnectionProvider
 import org.apache.kyuubi.engine.jdbc.util.KyuubiJdbcUtils
 import org.apache.kyuubi.session.{AbstractSession, SessionHandle, SessionManager}
 import org.apache.kyuubi.shaded.hive.service.rpc.thrift.{TGetInfoType, TGetInfoValue, TProtocolVersion}
@@ -49,6 +50,13 @@ class JdbcSessionImpl(
 
   private def normalizeConf: KyuubiConf = {
     val kyuubiConf = sessionManager.getConf.clone
+    if (kyuubiConf.get(ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED)) {
+      // checked on the raw client conf, before it is merged: the merged one cannot tell a
+      // client value from an engine one
+      StarRocksConnectionProvider.checkNoForbiddenSessionConf(
+        conf,
+        kyuubiConf.get(ENGINE_JDBC_CONNECTION_PROPAGATECREDENTIAL))
+    }
     if (kyuubiConf.get(ENGINE_JDBC_CONNECTION_PROPAGATECREDENTIAL)) {
       kyuubiConf.set(ENGINE_JDBC_CONNECTION_USER, user)
       kyuubiConf.set(ENGINE_JDBC_CONNECTION_PASSWORD, password)
