@@ -187,7 +187,21 @@ final class HiveMetastores {
     String requested = annotations.getOrDefault(PORT_KEY, "").trim();
     if (!requested.isEmpty()) {
       if (requested.chars().allMatch(Character::isDigit)) {
-        return Optional.of(new Resolved(scheme, Integer.parseInt(requested)));
+        // A port is 1 to 65535; a number beyond that is a mislabel and not a port. The Service is
+        // skipped with a warning, the way one with an unknown port name is: a throw here would
+        // cost the whole catalog update, not this one Service.
+        int port;
+        try {
+          port = Integer.parseInt(requested);
+        } catch (NumberFormatException e) {
+          LOG.warn("Skipping Service {}/{}: '{}' is not a port", namespace, name, requested);
+          return Optional.empty();
+        }
+        if (port < 1 || port > 65535) {
+          LOG.warn("Skipping Service {}/{}: {} is out of the port range", namespace, name, port);
+          return Optional.empty();
+        }
+        return Optional.of(new Resolved(scheme, port));
       }
       return ports.stream()
           .filter(p -> requested.equals(p.getName()))
