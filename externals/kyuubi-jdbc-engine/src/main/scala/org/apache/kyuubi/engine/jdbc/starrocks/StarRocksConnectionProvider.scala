@@ -44,7 +44,6 @@ class StarRocksConnectionProvider
   override def canHandle(providerClass: String): Boolean =
     StarRocksConnectionProvider.SUPPORTED_DRIVERS.exists(_.equalsIgnoreCase(providerClass))
 
-
   /**
    * Direct public SPI calls land here: they are session connections, so they take the full
    * impersonation path (fail-closed when no session user), not the base implementation.
@@ -172,7 +171,18 @@ object StarRocksConnectionProvider extends Logging {
     "allowpublickeyretrieval",
     "usecompression",
     "maxallowedpacket",
-"maxallowedpacket")
+    // TLS verification (MariaDB Connector/J): pin the server certificate or point at a
+    // truststore; both drivers share sslmode. MySQL Connector/J names its truststore
+    // options differently
+    "serversslcert",
+    "truststore",
+    "truststoretype",
+    "truststorepassword",
+    "trustcertificatekeystoreurl",
+    "trustcertificatekeystoretype",
+    "trustcertificatekeystorepassword",
+    // the kerberos SPN override for the GSSAPI path
+    "serviceprincipalname")
 
   private[jdbc] def validateConnectionOptions(
       url: String,
