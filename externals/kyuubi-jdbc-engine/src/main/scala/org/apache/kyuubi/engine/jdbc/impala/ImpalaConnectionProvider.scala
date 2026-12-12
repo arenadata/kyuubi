@@ -39,6 +39,10 @@ class ImpalaConnectionProvider extends JdbcConnectionProvider {
   override protected def connectionProperties(kyuubiConf: KyuubiConf): Map[String, String] =
     ImpalaConnectionProvider.delegationProperties(kyuubiConf)
 
+  /**
+   * Checked on the one-arg hook so every dispatch path reaches it: the base two-arg variant
+   * delegates to this method virtually, for session and bootstrap calls alike.
+   */
   override def getConnection(kyuubiConf: KyuubiConf): Connection = {
     ImpalaConnectionProvider.checkNoExplicitDelegation(kyuubiConf)
     super.getConnection(kyuubiConf)

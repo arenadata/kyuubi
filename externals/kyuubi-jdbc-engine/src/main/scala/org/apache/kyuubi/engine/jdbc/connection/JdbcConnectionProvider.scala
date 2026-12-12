@@ -41,6 +41,19 @@ abstract class JdbcConnectionProvider extends SupportServiceLoader with Logging 
    */
   protected def connectionProperties(kyuubiConf: KyuubiConf): Map[String, String] = Map.empty
 
+  /**
+   * Whether this provider runs each session as the Kyuubi session user when session
+   * impersonation is enabled for it (e.g. the StarRocks provider with its EXECUTE AS switch).
+   * With impersonation enabled, a provider without this capability must not be picked
+   * implicitly: sessions would silently run as the engine's own account.
+   */
+  def supportsSessionImpersonation: Boolean = false
+
+  /**
+   * The connection hook providers override. The two-arg variant delegates here, so a
+   * third-party provider written against the one-arg shape keeps working under the
+   * bootstrap-aware dispatch.
+   */
   def getConnection(kyuubiConf: KyuubiConf): Connection = {
     val properties = new Properties()
     val url = kyuubiConf.get(ENGINE_JDBC_CONNECTION_URL).get
@@ -70,4 +83,14 @@ abstract class JdbcConnectionProvider extends SupportServiceLoader with Logging 
     info(s"Got the connection to $url")
     connection
   }
+
+  /**
+   * @param bootstrap whether this connection belongs to the engine startup itself (the
+   *                  `kyuubi.engine.jdbc.initialize.sql` of a starting engine) rather than to a
+   *                  client session; a provider may treat the two differently, e.g. skip a
+   *                  session-user switch that no session has asked for yet. Providers that
+   *                  don't care delegate to [[getConnection(kyuubiConf)]].
+   */
+  def getConnection(kyuubiConf: KyuubiConf, bootstrap: Boolean): Connection =
+    getConnection(kyuubiConf)
 }

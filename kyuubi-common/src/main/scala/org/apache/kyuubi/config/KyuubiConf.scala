@@ -3853,6 +3853,19 @@ object KyuubiConf {
       .booleanConf
       .createWithDefault(false)
 
+  val ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED: ConfigEntry[Boolean] =
+    buildConf("kyuubi.engine.jdbc.starrocks.impersonation.enabled")
+      .doc("Whether the StarRocks JDBC connection provider runs each session as the Kyuubi " +
+        "session user via `EXECUTE AS '<user>'@'%' WITH NO REVERT`. The JDBC engine connects " +
+        "to StarRocks with its own credentials, so StarRocks must allow that user to " +
+        "delegate, e.g. `GRANT IMPERSONATE ON USER 'alice'@'%' TO USER 'kyuubi'@'%'`. Only " +
+        "the short session user name is accepted; the switch runs before any session " +
+        "statement and a connection that did not complete it is closed. The server drops " +
+        "client session values of this setting.")
+      .version("1.11.1")
+      .booleanConf
+      .createWithDefault(false)
+
   val ENGINE_JDBC_METADATA_OPERATION_TIMEOUT: ConfigEntry[Long] =
     buildConf("kyuubi.engine.jdbc.metadata.operation.timeout")
       .doc("Maximum time of a metadata request (GetSchemas, GetTables, GetColumns, ...) that " +
