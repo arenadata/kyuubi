@@ -157,7 +157,19 @@ object StarRocksConnectionProvider extends Logging {
     "sockettimeout",
     "allowpublickeyretrieval",
     "usecompression",
-    "maxallowedpacket")
+    "maxallowedpacket",
+    // TLS verification (MariaDB Connector/J): pin the server certificate or point at a
+    // truststore; both drivers share sslmode. MySQL Connector/J names its truststore
+    // options differently
+    "serversslcert",
+    "truststore",
+    "truststoretype",
+    "truststorepassword",
+    "trustcertificatekeystoreurl",
+    "trustcertificatekeystoretype",
+    "trustcertificatekeystorepassword",
+    // the kerberos SPN override for the GSSAPI path
+    "serviceprincipalname")
 
   private[jdbc] def validateConnectionOptions(url: String, properties: Seq[String]): Unit = {
     val lower = url.toLowerCase(Locale.ROOT)
@@ -214,7 +226,6 @@ object StarRocksConnectionProvider extends Logging {
           "hosts as the engine's own user, without the EXECUTE AS switch")
     }
   }
-
 
   def executeAs(connection: Connection, userName: String): Unit = {
     val statement = connection.createStatement()

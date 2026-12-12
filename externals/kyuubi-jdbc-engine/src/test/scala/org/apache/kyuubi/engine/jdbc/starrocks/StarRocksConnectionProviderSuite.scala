@@ -177,6 +177,25 @@ class StarRocksConnectionProviderSuite extends KyuubiFunSuite {
     assert(e.getMessage.contains("refusing to connect"))
   }
 
+  test("TLS options of both drivers pass validation") {
+    // MariaDB Connector/J: pin the server certificate, no truststore distribution needed
+    Seq(
+      "jdbc:mariadb://fe:9030/db?sslMode=VERIFY_IDENTITY&serverSslCert=/etc/ssl/certs/fe.crt",
+      "jdbc:mariadb://fe:9030/db?sslMode=VERIFY_CA&trustStore=/etc/ssl/certs/ts.jks" +
+        "&trustStoreType=JKS&trustStorePassword=secret",
+      "jdbc:mysql://fe:9030/db?sslMode=VERIFY_CA",
+      "jdbc:mysql://fe:9030/db?sslMode=REQUIRED",
+      "jdbc:mysql://fe:9030/db?trustCertificateKeyStoreUrl=file:/etc/ssl/certs/ts" +
+        "&trustCertificateKeyStoreType=JKS&trustCertificateKeyStorePassword=secret")
+      .foreach { url =>
+        StarRocksConnectionProvider.validateConnectionOptions(url, Seq.empty)
+      }
+    // the GSSAPI service principal override for the kerberos path
+    StarRocksConnectionProvider.validateConnectionOptions(
+      "jdbc:mariadb://fe:9030/db?servicePrincipalName=starrocks/fe@REALM",
+      Seq.empty)
+  }
+
   test("options outside the allow-list are refused: reconnect, failover, config profiles") {
     val multiHost = intercept[KyuubiSQLException](
       StarRocksConnectionProvider.validateConnectionOptions(
