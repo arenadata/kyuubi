@@ -202,6 +202,26 @@ class StarRocksConnectionProviderSuite extends KyuubiFunSuite {
     assert(e.getMessage.contains("refusing to connect"))
   }
 
+  test("TLS options of both drivers pass validation") {
+    // MariaDB Connector/J: pin the server certificate, no truststore distribution needed
+    Seq(
+      "jdbc:mariadb://fe:9030/db?sslMode=VERIFY_IDENTITY&serverSslCert=/etc/ssl/certs/fe.crt",
+      "jdbc:mariadb://fe:9030/db?sslMode=VERIFY_CA&trustStore=/etc/ssl/certs/ts.jks" +
+        "&trustStoreType=JKS&trustStorePassword=secret",
+      "jdbc:mysql://fe:9030/db?sslMode=VERIFY_CA",
+      "jdbc:mysql://fe:9030/db?sslMode=REQUIRED",
+      "jdbc:mysql://fe:9030/db?trustCertificateKeyStoreUrl=file:/etc/ssl/certs/ts" +
+        "&trustCertificateKeyStoreType=JKS&trustCertificateKeyStorePassword=secret")
+      .foreach { url =>
+        StarRocksConnectionProvider.validateConnectionOptions(url, Seq.empty, Some("starrocks"))
+      }
+    // the GSSAPI service principal override for the kerberos path
+    StarRocksConnectionProvider.validateConnectionOptions(
+      "jdbc:mariadb://fe:9030/db?servicePrincipalName=starrocks/fe@REALM",
+      Seq.empty,
+      Some("starrocks"))
+  }
+
   test("options outside the allow-list are refused: reconnect, failover, config profiles") {
     val multiHost = intercept[KyuubiSQLException](
       StarRocksConnectionProvider.validateConnectionOptions(
@@ -260,7 +280,7 @@ class StarRocksConnectionProviderSuite extends KyuubiFunSuite {
     // the connector splits the raw query before decoding, so a %-encoded "&" belongs to
     // the value; the old whole-URL decode turned it into a phantom autoReconnect option
     StarRocksConnectionProvider.validateConnectionOptions(
-      "jdbc:mysql://fe:9030/db?connectTimeout=30%26000&sslMode=REQUIRED",
+      "jdbc:mysql://fe:9030/db?trustStorePassword=secret%26more&sslMode=REQUIRED",
       Seq.empty)
     // a %-encoded option KEY is still decoded and checked
     val e = intercept[KyuubiSQLException](
