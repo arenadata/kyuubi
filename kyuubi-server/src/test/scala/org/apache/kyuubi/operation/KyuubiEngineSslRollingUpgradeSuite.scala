@@ -96,12 +96,14 @@ class KyuubiEngineSslRollingUpgradeSuite extends KyuubiFunSuite {
       // long enough for an idle engine to wait for the next server in a test
       .set(ENGINE_IDLE_TIMEOUT, 60000L)
       .set(ENGINE_SSL_ENABLED, engineSsl)
+      // Engines register their address, which the test certificate always covers. The host
+      // name an engine resolves may be missing from it where reverse DNS differs between JVMs.
+      .set(FRONTEND_CONNECTION_URL_USE_HOSTNAME, false)
       .set("kyuubi.metrics.enabled", "false")
       .set("kyuubi.ha.zookeeper.connection.retry.policy", "ONE_TIME")
       .set("spark.ui.enabled", "false")
       .set("spark.sql.catalogImplementation", "in-memory")
     if (engineSsl) {
-      // Engines register their real host, which the test certificate covers on any machine.
       val settings = engineSslServerConf(goodKeyStore) ++ Map(
         CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH -> credentialProviderPath)
       settings.foreach { case (k, v) => conf.set(k, v) }
