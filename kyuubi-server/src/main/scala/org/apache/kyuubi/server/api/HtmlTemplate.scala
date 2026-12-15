@@ -17,48 +17,36 @@
 
 package org.apache.kyuubi.server.api
 
+import java.io.{StringReader, StringWriter}
 import java.nio.charset.StandardCharsets
 
-import scala.util.matching.Regex
+import scala.collection.JavaConverters._
+
+import com.github.mustachejava.{DefaultMustacheFactory, Mustache}
 
 import org.apache.kyuubi.server.api.HtmlTemplate.Html
 
 /**
- * An HTML template. A {{name}} placeholder is replaced with the value given for it, which is
- * either escaped text or the markup rendered from another template.
- *
- * @param name   the name of the template in error messages
- * @param source the markup of the template
+ * A Mustache HTML template. A {{name}} placeholder is replaced with the escaped text given for
+ * it, a {{{name}}} placeholder with the markup of an [[Html]] value, e.g. another template.
  */
-private[api] class HtmlTemplate(name: String, source: String) {
+private[api] class HtmlTemplate private (template: Mustache) {
 
-  private val placeholders =
-    HtmlTemplate.PLACEHOLDER.findAllMatchIn(source).map(_.group(1)).toSet
-
-  /**
-   * @throws IllegalArgumentException unless the values are given for exactly the placeholders of
-   *                                  this template
-   */
-  def render(values: (String, Html)*): Html = {
-    val valueOf = values.toMap
-    require(
-      valueOf.keySet == placeholders,
-      s"The HTML template $name takes the values ${placeholders.toSeq.sorted.mkString(", ")}, " +
-        s"not ${valueOf.keys.toSeq.sorted.mkString(", ")}")
-    new Html(HtmlTemplate.PLACEHOLDER.replaceAllIn(
-      source,
-      placeholder => Regex.quoteReplacement(valueOf(placeholder.group(1)).markup)))
+  def render(values: (String, AnyRef)*): Html = {
+    val writer = new StringWriter()
+    template.execute(writer, values.toMap.asJava).flush()
+    new Html(writer.toString)
   }
 }
 
 private[api] object HtmlTemplate {
 
-  /** Markup that is safe to put into a page: escaped text or a rendered template. */
+  /** Markup that is safe to put into a page, rendered from a template. */
   final class Html private[HtmlTemplate] (val markup: String) {
     override def toString: String = markup
   }
 
-  private val PLACEHOLDER = """\{\{(\w+)\}\}""".r
+  private val factory = new DefaultMustacheFactory()
 
   private val LICENSE_COMMENT = """(?s)\A\s*<!--.*?-->""".r
 
@@ -74,16 +62,10 @@ private[api] object HtmlTemplate {
     val source =
       try new String(in.readAllBytes(), StandardCharsets.UTF_8)
       finally in.close()
-    new HtmlTemplate(resource, LICENSE_COMMENT.replaceFirstIn(source, "").trim)
+    compile(resource, LICENSE_COMMENT.replaceFirstIn(source, "").trim)
   }
 
-  /** The text, with the characters that HTML reads as markup escaped. */
-  def text(value: String): Html =
-    new Html(
-      value
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\"", "&quot;")
-        .replace("'", "&#39;"))
+  /** Compiles the markup of a template, named by `name` in error messages. */
+  def compile(name: String, markup: String): HtmlTemplate =
+    new HtmlTemplate(factory.compile(new StringReader(markup), name))
 }

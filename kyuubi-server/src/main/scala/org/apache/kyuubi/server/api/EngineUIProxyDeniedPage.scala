@@ -19,7 +19,6 @@ package org.apache.kyuubi.server.api
 
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.server.api.DeniedRequest.{HostNotAllowed, InvalidAddress, ProxyDisabled}
-import org.apache.kyuubi.server.api.HtmlTemplate.text
 
 /** The page the engine UI proxy answers a denied request with. */
 private[api] object EngineUIProxyDeniedPage {
@@ -31,31 +30,27 @@ private[api] object EngineUIProxyDeniedPage {
   private val hostNotAllowed = HtmlTemplate("engine-ui-proxy/host-not-allowed.html")
   private val invalidAddress = HtmlTemplate("engine-ui-proxy/invalid-address.html")
 
-  private val enabledKey =
-    "enabledKey" -> text(KyuubiConf.FRONTEND_REST_ENGINE_UI_PROXY_ENABLED.key)
-  private val hostsKey = "hostsKey" -> text(KyuubiConf.FRONTEND_REST_ENGINE_UI_PROXY_HOSTS.key)
+  private val enabledKey = "enabledKey" -> KyuubiConf.FRONTEND_REST_ENGINE_UI_PROXY_ENABLED.key
+  private val hostsKey = "hostsKey" -> KyuubiConf.FRONTEND_REST_ENGINE_UI_PROXY_HOSTS.key
 
   def render(denied: DeniedRequest): String = {
     val (title, message) = denied match {
       case ProxyDisabled(Some(target)) =>
         (
           "Engine UI proxy is disabled",
-          proxyDisabled.render(enabledKey, "host" -> text(target.host), hostsKey))
+          proxyDisabled.render(enabledKey, "host" -> target.host, hostsKey))
       case ProxyDisabled(None) =>
         ("Engine UI proxy is disabled", proxyDisabledNoTarget.render(enabledKey, hostsKey))
       case HostNotAllowed(target) =>
         (
           "Engine UI host is not allowed",
-          hostNotAllowed.render("host" -> text(target.host), hostsKey))
+          hostNotAllowed.render("host" -> target.host, hostsKey))
       case InvalidAddress =>
         ("Invalid Engine UI address", invalidAddress.render())
     }
     val target = denied.target.map { address =>
-      targetEngine.render("host" -> text(address.host), "port" -> text(address.port.toString))
+      targetEngine.render("host" -> address.host, "port" -> address.port.toString)
     }
-    page.render(
-      "title" -> text(title),
-      "target" -> target.getOrElse(text("")),
-      "message" -> message).markup
+    page.render("title" -> title, "target" -> target.getOrElse(""), "message" -> message).markup
   }
 }
