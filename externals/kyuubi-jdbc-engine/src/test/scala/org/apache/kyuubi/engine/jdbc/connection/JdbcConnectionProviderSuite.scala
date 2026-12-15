@@ -101,4 +101,21 @@ class JdbcConnectionProviderSuite extends KyuubiFunSuite {
       "jdbc:mysql://fe:9030/db?trustStoreP%61ssword=secret") ===
       "jdbc:mysql://fe:9030/db?trustStoreP%61ssword=***")
   }
+
+  test("credentials in the URL authority are masked, query identities are not") {
+    assert(JdbcConnectionProvider.redactedUrl(
+      "jdbc:mysql://user:secret@fe:9030/db") ===
+      "jdbc:mysql://***@fe:9030/db")
+    assert(JdbcConnectionProvider.redactedUrl(
+      "jdbc:mariadb://user:secret@fe:9030/db?sslMode=VERIFY_IDENTITY") ===
+      "jdbc:mariadb://***@fe:9030/db?sslMode=VERIFY_IDENTITY")
+    // a user@realm shape inside the query is not a secret: only the authority is masked
+    assert(JdbcConnectionProvider.redactedUrl(
+      "jdbc:mariadb://fe:9030/db?servicePrincipalName=starrocks/fe@REALM") ===
+      "jdbc:mariadb://fe:9030/db?servicePrincipalName=starrocks/fe@REALM")
+    // an authority without credentials stays untouched
+    assert(JdbcConnectionProvider.redactedUrl(
+      "jdbc:mysql://fe:9030/db?sslMode=REQUIRED") ===
+      "jdbc:mysql://fe:9030/db?sslMode=REQUIRED")
+  }
 }
