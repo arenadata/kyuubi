@@ -31,6 +31,7 @@ import scala.util.Try
 import org.apache.kyuubi.Logging
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
+import org.apache.kyuubi.service.TBinaryFrontendService
 import org.apache.kyuubi.shaded.thrift.transport.{TServerSocket, TSocket, TSSLTransportFactory, TTransportException}
 import org.apache.kyuubi.shaded.thrift.transport.TSSLTransportFactory.TSSLTransportParameters
 
@@ -41,6 +42,7 @@ import org.apache.kyuubi.shaded.thrift.transport.TSSLTransportFactory.TSSLTransp
  * @param keyManagerFactory initialized with the engine key store, used by Spark Connect
  * @param keyStore the key store the Thrift listener loads through Thrift
  * @param protocols the TLS protocol versions the listeners enable
+ * @param disallowedProtocols the configured protocols the Thrift listener disables
  * @param cipherSuites the cipher suites the listeners enable; when empty, each listener keeps the
  *                     defaults of its TLS stack
  */
@@ -48,6 +50,7 @@ final class EngineSslServerMaterial private[util] (
     val keyManagerFactory: KeyManagerFactory,
     private[util] val keyStore: StoreFile,
     val protocols: Seq[String],
+    private[util] val disallowedProtocols: Set[String],
     val cipherSuites: Seq[String])
 
 /**
@@ -167,8 +170,8 @@ object EngineSslUtils extends Logging {
     val probe =
       sslContext.getServerSocketFactory.createServerSocket().asInstanceOf[SSLServerSocket]
     try {
-      val protocols =
-        enabledProtocols(probe.getEnabledProtocols, conf.get(ENGINE_SSL_DISALLOWED_PROTOCOLS))
+      val disallowedProtocols = conf.get(ENGINE_SSL_DISALLOWED_PROTOCOLS)
+      val protocols = enabledProtocols(probe.getEnabledProtocols, disallowedProtocols)
       val includeCipherSuites = conf.get(ENGINE_SSL_INCLUDE_CIPHER_SUITES)
       val cipherSuites =
         if (includeCipherSuites.nonEmpty) {
@@ -176,7 +179,12 @@ object EngineSslUtils extends Logging {
         } else {
           Array.empty[String]
         }
-      new EngineSslServerMaterial(kmf, keyStore, protocols.toSeq, cipherSuites.toSeq)
+      new EngineSslServerMaterial(
+        kmf,
+        keyStore,
+        protocols.toSeq,
+        disallowedProtocols,
+        cipherSuites.toSeq)
     } finally {
       probe.close()
     }
@@ -249,45 +257,34 @@ object EngineSslUtils extends Logging {
   }
 
   /**
-   * Create the TLS listener of an engine's Thrift binary frontend with Thrift, which loads the
-   * key store, then restrict it to the protocols of the policy.
+   * Create the TLS listener of an engine's Thrift binary frontend, the same way as the TLS
+   * listener of the Kyuubi server frontend.
    */
   def newServerSocket(
       m: EngineSslServerMaterial,
       port: Int,
-      bindAddr: InetAddress): TServerSocket = {
-    val params =
-      if (m.cipherSuites.nonEmpty) {
-        new TSSLTransportParameters("TLS", m.cipherSuites.toArray)
-      } else {
-        new TSSLTransportParameters()
-      }
-    params.setKeyStore(
+      bindAddr: InetAddress): TServerSocket =
+    TBinaryFrontendService.newSslServerSocket(
+      port,
+      bindAddr,
       m.keyStore.path,
       m.keyStore.password.orNull,
-      m.keyStore.managerAlgorithm,
-      m.keyStore.storeType)
-    val tServerSocket = TSSLTransportFactory.getServerSocket(port, 0, bindAddr, params)
-    try {
-      val serverSocket = tServerSocket.getServerSocket.asInstanceOf[SSLServerSocket]
-      serverSocket.setEnabledProtocols(m.protocols.toArray)
-      info("Engine TLS listener enabled protocols: " +
-        serverSocket.getEnabledProtocols.mkString(","))
-      tServerSocket
-    } catch {
-      case e: Throwable =>
-        Try(tServerSocket.close())
-        throw e
-    }
-  }
+      Some(m.keyStore.storeType),
+      Some(m.keyStore.managerAlgorithm),
+      m.disallowedProtocols,
+      ENGINE_SSL_DISALLOWED_PROTOCOLS.key,
+      m.cipherSuites)
 
   /** The protocols left after removing the disallowed ones, ignoring case. */
-  def enabledProtocols(enabled: Array[String], disallowed: Set[String]): Array[String] = {
+  def enabledProtocols(
+      enabled: Array[String],
+      disallowed: Set[String],
+      disallowedKey: String = ENGINE_SSL_DISALLOWED_PROTOCOLS.key): Array[String] = {
     val lowerDisallowed = disallowed.map(_.toLowerCase(Locale.ROOT))
     val remaining = enabled.filterNot(p => lowerDisallowed.contains(p.toLowerCase(Locale.ROOT)))
     if (remaining.isEmpty) {
       throw new IllegalArgumentException(
-        s"No TLS protocol remains enabled after applying ${ENGINE_SSL_DISALLOWED_PROTOCOLS.key}=" +
+        s"No TLS protocol remains enabled after applying $disallowedKey=" +
           s"${disallowed.mkString(",")} to the protocols enabled by the JVM: " +
           enabled.mkString(","))
     }

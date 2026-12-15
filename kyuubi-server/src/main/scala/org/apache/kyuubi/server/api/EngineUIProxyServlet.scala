@@ -39,7 +39,7 @@ import org.apache.kyuubi.util.EngineSslClientContext
 /**
  * Proxies the web UIs of engines on the allowed hosts. A web UI served over HTTPS is addressed
  * as /engine-ui/https/host:port, and its certificate is verified like the certificates of the
- * engine listeners: with the engine trust store, against the expected host name when set.
+ * engine listeners: with the engine trust store, against the host of the address.
  *
  * @param engineSsl the trust material for web UIs served over HTTPS, the JVM default trust
  *                  store when not given
