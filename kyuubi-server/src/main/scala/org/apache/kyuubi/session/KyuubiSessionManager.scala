@@ -78,8 +78,8 @@ class KyuubiSessionManager private (name: String) extends SessionManager(name) {
 
   val tempFileService = new TempFileService()
 
-  // Built once from the server conf. The Thrift connections to engines share its SSLContext, so
-  // TLS sessions can be resumed; the Spark Connect channels share its trust managers.
+  // Built once from the server conf. The Spark Connect channels and the engine UI proxy share
+  // its trust managers; the Thrift connections load its trust store through Thrift.
   private[kyuubi] lazy val engineSslClientContext: EngineSslClientContext =
     EngineSslUtils.loadClientContext(getConf)
 
