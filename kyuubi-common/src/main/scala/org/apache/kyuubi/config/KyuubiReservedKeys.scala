@@ -42,10 +42,6 @@ object KyuubiReservedKeys {
   // Service discovery attribute published only by engines whose listeners serve TLS, with the
   // value "true". An engine without it is a plaintext engine.
   final val KYUUBI_ENGINE_TRANSPORT_SSL = "kyuubi.engine.transport.ssl"
-  // Service discovery attribute published only by engines that serve TLS with a certificate
-  // they created themselves: the base64url SHA-256 of the certificate, which the Kyuubi server
-  // accepts instead of a certificate issued by a trusted CA.
-  final val KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT = "kyuubi.engine.certificate.fingerprint"
   final val KYUUBI_ENGINE_SUBMIT_TIME_KEY = "kyuubi.engine.submit.time"
   final val KYUUBI_ENGINE_CREDENTIALS_KEY = "kyuubi.engine.credentials"
   final val KYUUBI_ENGINE_APP_MGR_INFO_KEY = "kyuubi.engine.appMgrInfo"

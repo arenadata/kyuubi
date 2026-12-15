@@ -28,12 +28,10 @@ import org.apache.kyuubi.{BoundedCall, KyuubiFunSuite}
 import org.apache.kyuubi.KeyStoreTestUtils._
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
-import org.apache.kyuubi.config.KyuubiReservedKeys.{KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT, KYUUBI_ENGINE_CONNECT_URL, KYUUBI_ENGINE_TRANSPORT_SSL}
+import org.apache.kyuubi.config.KyuubiReservedKeys.{KYUUBI_ENGINE_CONNECT_URL, KYUUBI_ENGINE_TRANSPORT_SSL}
 import org.apache.kyuubi.service.TBinaryFrontendService
-import org.apache.kyuubi.service.authentication.EngineCertificate
 import org.apache.kyuubi.shaded.hive.service.rpc.thrift.TCloseSessionReq
 import org.apache.kyuubi.shaded.thrift.transport.TTransportException
-import org.apache.kyuubi.util.EngineSslUtils
 
 class SparkEngineSslMisconfigSuite extends KyuubiFunSuite {
   import SparkEngineSslSuite._
@@ -77,32 +75,10 @@ class SparkEngineSslMisconfigSuite extends KyuubiFunSuite {
     failure.get
   }
 
-  test("without a key store, the engine serves a certificate it created on both channels") {
-    val settings = Map(
-      ENGINE_SSL_ENABLED.key -> "true",
-      FRONTEND_PROTOCOLS.key -> "THRIFT_BINARY,SPARK_CONNECT")
-    withEngine(settings) { engine =>
-      val frontend = engine.frontendServices.head.asInstanceOf[TBinaryFrontendService]
-      assert(frontend.engineSslEnabled)
-      assert(frontend.attributes.get(KYUUBI_ENGINE_TRANSPORT_SSL) === Some("true"))
-      val fingerprint = frontend.attributes.get(KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT)
-      assert(fingerprint.isDefined)
-
-      val serverConf = KyuubiConf(false)
-      val trusting = EngineSslUtils.fingerprintClientContext(serverConf, fingerprint.get)
-      val other =
-        EngineSslUtils.fingerprintClientContext(
-          serverConf,
-          EngineCertificate.generate().fingerprint)
-      Seq(frontend.connectionUrl, engine.connectUrl.get).foreach { url =>
-        EngineSslUtils.openClientSocket(trusting, hostOf(url), portOf(url), 30000, 30000, 1024)
-          .close()
-        val e = intercept[TTransportException] {
-          EngineSslUtils.openClientSocket(other, hostOf(url), portOf(url), 30000, 30000, 1024)
-        }
-        assert(e.getMessage.contains("not the one the engine published"))
-      }
-    }
+  test("without a key store the engine fails to start and names the setting") {
+    val e = createSparkFailure[IllegalArgumentException](Map(ENGINE_SSL_ENABLED.key -> "true"))()
+    assert(e.getMessage.contains(s"${ENGINE_SSL_KEYSTORE_PATH.key} not configured"))
+    assert(e.getMessage.contains(s"spark.${ENGINE_SSL_KEYSTORE_PATH.key}"))
   }
 
   test("an unresolvable key store password names the alias and the engine side setting") {
@@ -187,7 +163,7 @@ class SparkEngineSslMisconfigSuite extends KyuubiFunSuite {
 
   // a TLS handshake with only the given protocol and cipher suite enabled on the client
   private def handshake(url: String, protocol: String, cipherSuite: Option[String]): Unit = {
-    val socket = clientContext.socketFactory.createSocket(hostOf(url), portOf(url))
+    val socket = clientContext.sslContext.getSocketFactory.createSocket(hostOf(url), portOf(url))
       .asInstanceOf[SSLSocket]
     try {
       socket.setSoTimeout(30000)

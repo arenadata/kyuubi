@@ -56,17 +56,14 @@ class SparkConnectSessionManager(
     val builder: ManagedChannelBuilder[_] = ssl match {
       case Some(ctx) =>
         // There is no plaintext fallback. grpc-netty verifies the engine certificate against
-        // the channel authority, the host of connectUrl unless expectedHostname replaces it,
-        // unless the trust manager checks a fingerprint instead.
+        // the channel authority, the host of connectUrl.
         val sslContext = GrpcSslContexts.configure(SslContextBuilder.forClient(), SslProvider.JDK)
         sslContext.trustManager(ctx.trustManagers.head)
         if (ctx.protocols.nonEmpty) sslContext.protocols(ctx.protocols: _*)
         if (ctx.cipherSuites.nonEmpty) sslContext.ciphers(ctx.cipherSuites.asJava)
-        val tlsBuilder = NettyChannelBuilder.forTarget(connectUrl)
+        NettyChannelBuilder.forTarget(connectUrl)
           .negotiationType(NegotiationType.TLS)
           .sslContext(sslContext.build())
-        ctx.expectedHostname.foreach(tlsBuilder.overrideAuthority)
-        tlsBuilder
       case None => ManagedChannelBuilder.forTarget(connectUrl).usePlaintext()
     }
     if (backendService.sessionManager.getConf.get(ENGINE_SECURITY_ENABLED)) {

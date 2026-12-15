@@ -18,12 +18,12 @@
 package org.apache.kyuubi.util
 
 import java.io.{EOFException, IOException}
-import java.net.{InetAddress, InetSocketAddress, Socket, SocketTimeoutException}
+import java.net.{InetAddress, SocketTimeoutException}
 import java.nio.file.{Files, Paths}
 import java.security.{GeneralSecurityException, KeyStore, KeyStoreException}
 import java.security.cert.{CertificateExpiredException, CertificateNotYetValidException, CertPathBuilderException, CertPathValidatorException}
 import java.util.Locale
-import javax.net.ssl.{KeyManagerFactory, SSLContext, SSLServerSocket, SSLSocket, SSLSocketFactory, TrustManager, TrustManagerFactory}
+import javax.net.ssl.{KeyManagerFactory, SSLContext, SSLServerSocket, SSLSocket, TrustManager, TrustManagerFactory}
 
 import scala.collection.JavaConverters._
 import scala.util.Try
@@ -31,34 +31,43 @@ import scala.util.Try
 import org.apache.kyuubi.Logging
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
-import org.apache.kyuubi.service.authentication.EngineCertificate
-import org.apache.kyuubi.shaded.thrift.transport.{TServerSocket, TSocket, TTransportException}
+import org.apache.kyuubi.shaded.thrift.transport.{TServerSocket, TSocket, TSSLTransportFactory, TTransportException}
+import org.apache.kyuubi.shaded.thrift.transport.TSSLTransportFactory.TSSLTransportParameters
 
 /**
  * Key material and TLS policy of the listeners of an engine, loaded once. The Thrift and the
  * Spark Connect listener serve the same certificate with the same protocols and cipher suites.
  *
- * @param keyManagerFactory initialized with the engine key store
- * @param sslContext the context of the Thrift listener, initialized with the same key managers
+ * @param keyManagerFactory initialized with the engine key store, used by Spark Connect
+ * @param keyStore the key store the Thrift listener loads through Thrift
  * @param protocols the TLS protocol versions the listeners enable
  * @param cipherSuites the cipher suites the listeners enable; when empty, each listener keeps the
  *                     defaults of its TLS stack
- * @param certificateFingerprint defined if the engine created its certificate itself, see
- *                               [[EngineCertificate]], instead of loading a key store
  */
 final class EngineSslServerMaterial private[util] (
     val keyManagerFactory: KeyManagerFactory,
-    val sslContext: SSLContext,
+    private[util] val keyStore: StoreFile,
     val protocols: Seq[String],
-    val cipherSuites: Seq[String],
-    val certificateFingerprint: Option[String] = None)
+    val cipherSuites: Seq[String])
+
+/**
+ * A key store or trust store file with what Thrift needs to load it. The password is resolved
+ * once, from the configuration or a Hadoop credential provider, and never printed.
+ */
+final private[util] class StoreFile(
+    val path: String,
+    val password: Option[String],
+    val storeType: String,
+    val managerAlgorithm: String) {
+  override def toString: String = s"StoreFile($path, $storeType)"
+}
 
 /**
  * Trust material the Kyuubi server uses to open TLS connections to engines.
  *
- * @param trustManagers verify the engine certificates, also reused by the gRPC channel
- * @param expectedHostname the name engine certificates are verified against instead of the
- *                         host the engine registers
+ * @param trustManagers verify the engine certificates on the gRPC channel and the UI proxy
+ * @param trustStore the trust store the Thrift connections load through Thrift, None for the
+ *                   JVM default trust store
  * @param trustSource the trust store path, or a description of the JVM default trust store,
  *                    only used in messages
  * @param protocols the TLS protocol versions the connections enable, the JVM defaults if empty
@@ -66,19 +75,17 @@ final class EngineSslServerMaterial private[util] (
  */
 final class EngineSslClientContext(
     val trustManagers: Array[TrustManager],
-    val expectedHostname: Option[String],
+    private[util] val trustStore: Option[StoreFile],
     val trustSource: String,
     val protocols: Seq[String] = Nil,
     val cipherSuites: Seq[String] = Nil) {
 
-  // built once, so that TLS sessions can be resumed across engine connections
+  // built once, so that TLS sessions can be resumed across UI proxy connections
   val sslContext: SSLContext = {
     val context = SSLContext.getInstance("TLS")
     context.init(null, trustManagers, null)
     context
   }
-
-  def socketFactory: SSLSocketFactory = sslContext.getSocketFactory
 }
 
 /**
@@ -89,37 +96,23 @@ object EngineSslUtils extends Logging {
 
   val JVM_DEFAULT_TRUST_SOURCE = "JVM default trust store"
 
-  val FINGERPRINT_TRUST_SOURCE = "the certificate fingerprint the engine published"
-
-  // An engine creates its own certificate when it has no key store.
-  private def createsCertificate(engineConf: KyuubiConf): Boolean =
-    engineConf.get(ENGINE_SSL_KEYSTORE_PATH).forall(_.trim.isEmpty)
-
   /**
-   * Whether a Kyuubi server expects its engines to create their own certificates, and trusts
-   * them by the fingerprint they publish: when it has neither a key store to forward to them
-   * nor a trust store to verify the certificates of key stores configured on the engine side.
-   */
-  def expectsGeneratedCertificates(serverConf: KyuubiConf): Boolean =
-    serverConf.get(ENGINE_SSL_KEYSTORE_PATH).forall(_.trim.isEmpty) &&
-      serverConf.get(ENGINE_SSL_TRUSTSTORE_PATH).forall(_.trim.isEmpty)
-
-  /**
-   * Load the key material of an engine's TLS listeners and apply the protocol and cipher suite
-   * policy to it: the configured key store, or a certificate the engine creates when there is
-   * none. Error messages name the config key to fix and never contain the password.
+   * Load the key material of an engine's TLS listeners from the configured key store and apply
+   * the protocol and cipher suite policy to it. Error messages name the config key to fix and
+   * never contain the password.
    */
   def loadServerMaterial(conf: KyuubiConf): EngineSslServerMaterial = {
-    if (createsCertificate(conf)) {
-      val certificate = EngineCertificate.generate()
-      withPolicy(certificate.keyManagerFactory, conf, Some(certificate.fingerprint))
-    } else {
-      withPolicy(loadKeyManagerFactory(conf), conf, None)
-    }
+    val (kmf, keyStore) = loadKeyManagerFactory(conf)
+    withPolicy(kmf, keyStore, conf)
   }
 
-  private def loadKeyManagerFactory(conf: KyuubiConf): KeyManagerFactory = {
-    val path = conf.get(ENGINE_SSL_KEYSTORE_PATH).get
+  private def loadKeyManagerFactory(conf: KyuubiConf): (KeyManagerFactory, StoreFile) = {
+    val path = conf.get(ENGINE_SSL_KEYSTORE_PATH).map(_.trim).filter(_.nonEmpty).getOrElse {
+      throw new IllegalArgumentException(
+        s"${ENGINE_SSL_KEYSTORE_PATH.key} not configured. An engine serving TLS needs a key " +
+          "store: set it on the Kyuubi server, which forwards it to engines, or set " +
+          s"spark.${ENGINE_SSL_KEYSTORE_PATH.key} in the engine-side spark-defaults.conf")
+    }
     val password = KyuubiHadoopUtils.getPassword(conf, ENGINE_SSL_KEYSTORE_PASSWORD).getOrElse {
       throw new IllegalArgumentException(
         s"${ENGINE_SSL_KEYSTORE_PASSWORD.key} not configured. The Kyuubi server does not " +
@@ -160,13 +153,13 @@ object EngineSslUtils extends Logging {
             s"${ENGINE_SSL_KEYSTORE_PASSWORD.key}, which is also used as the key password",
           e)
     }
-    kmf
+    (kmf, new StoreFile(path, Some(password), storeType, algorithm))
   }
 
   private def withPolicy(
       kmf: KeyManagerFactory,
-      conf: KyuubiConf,
-      certificateFingerprint: Option[String]): EngineSslServerMaterial = {
+      keyStore: StoreFile,
+      conf: KyuubiConf): EngineSslServerMaterial = {
     val sslContext = SSLContext.getInstance("TLS")
     sslContext.init(kmf.getKeyManagers, null, null)
     // the protocol and cipher suite policy is resolved once, against an unbound socket, so that
@@ -183,12 +176,7 @@ object EngineSslUtils extends Logging {
         } else {
           Array.empty[String]
         }
-      new EngineSslServerMaterial(
-        kmf,
-        sslContext,
-        protocols.toSeq,
-        cipherSuites.toSeq,
-        certificateFingerprint)
+      new EngineSslServerMaterial(kmf, keyStore, protocols.toSeq, cipherSuites.toSeq)
     } finally {
       probe.close()
     }
@@ -199,16 +187,19 @@ object EngineSslUtils extends Logging {
    * trust store path, the JVM default trust store is used.
    */
   def loadClientContext(serverConf: KyuubiConf): EngineSslClientContext = {
-    val expectedHostname = serverConf.get(ENGINE_SSL_EXPECTED_HOSTNAME).map(_.trim)
-    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm)
+    val algorithm = TrustManagerFactory.getDefaultAlgorithm
+    val tmf = TrustManagerFactory.getInstance(algorithm)
     serverConf.get(ENGINE_SSL_TRUSTSTORE_PATH) match {
       case Some(path) =>
+        val storeType =
+          serverConf.get(ENGINE_SSL_TRUSTSTORE_TYPE).getOrElse(KeyStore.getDefaultType)
+        val password = KyuubiHadoopUtils.getPassword(serverConf, ENGINE_SSL_TRUSTSTORE_PASSWORD)
         val trustStore = loadStore(
           path,
           ENGINE_SSL_TRUSTSTORE_PATH.key,
-          serverConf.get(ENGINE_SSL_TRUSTSTORE_TYPE).getOrElse(KeyStore.getDefaultType),
+          storeType,
           ENGINE_SSL_TRUSTSTORE_TYPE.key,
-          KyuubiHadoopUtils.getPassword(serverConf, ENGINE_SSL_TRUSTSTORE_PASSWORD),
+          password,
           ENGINE_SSL_TRUSTSTORE_PASSWORD.key,
           "")
         // an empty store would only fail at the first handshake, with a misleading message
@@ -218,26 +209,16 @@ object EngineSslUtils extends Logging {
               s"certificate; a PKCS12 trust store needs ${ENGINE_SSL_TRUSTSTORE_PASSWORD.key}")
         }
         tmf.init(trustStore)
-        clientContext(serverConf, tmf.getTrustManagers, expectedHostname, path)
+        clientContext(
+          serverConf,
+          tmf.getTrustManagers,
+          Some(new StoreFile(path, password, storeType, algorithm)),
+          path)
       case None =>
         tmf.init(null: KeyStore)
-        clientContext(serverConf, tmf.getTrustManagers, expectedHostname, JVM_DEFAULT_TRUST_SOURCE)
+        clientContext(serverConf, tmf.getTrustManagers, None, JVM_DEFAULT_TRUST_SOURCE)
     }
   }
-
-  /**
-   * The trust material to connect to an engine that created its certificate itself: only the
-   * certificate with the fingerprint the engine published in service discovery is accepted,
-   * whatever host serves it.
-   */
-  def fingerprintClientContext(
-      serverConf: KyuubiConf,
-      fingerprint: String): EngineSslClientContext =
-    clientContext(
-      serverConf,
-      Array(EngineCertificate.trustManager(fingerprint)),
-      None,
-      FINGERPRINT_TRUST_SOURCE)
 
   // The connections of the Kyuubi server follow the protocol and cipher suite policy of the
   // engine listeners. Spark Connect serves the defaults of gRPC, so for it the policy is only
@@ -245,7 +226,7 @@ object EngineSslUtils extends Logging {
   private def clientContext(
       serverConf: KyuubiConf,
       trustManagers: Array[TrustManager],
-      expectedHostname: Option[String],
+      trustStore: Option[StoreFile],
       trustSource: String): EngineSslClientContext = {
     val probe = SSLContext.getInstance("TLS")
     probe.init(null, trustManagers, null)
@@ -261,35 +242,42 @@ object EngineSslUtils extends Logging {
       }
     new EngineSslClientContext(
       trustManagers,
-      expectedHostname,
+      trustStore,
       trustSource,
       protocols.toSeq,
       cipherSuites.toSeq)
   }
 
-  /** Create the TLS listener of an engine's Thrift binary frontend. */
+  /**
+   * Create the TLS listener of an engine's Thrift binary frontend with Thrift, which loads the
+   * key store, then restrict it to the protocols of the policy.
+   */
   def newServerSocket(
       m: EngineSslServerMaterial,
       port: Int,
       bindAddr: InetAddress): TServerSocket = {
-    val serverSocket = m.sslContext.getServerSocketFactory
-      .createServerSocket(port, -1, bindAddr).asInstanceOf[SSLServerSocket]
+    val params =
+      if (m.cipherSuites.nonEmpty) {
+        new TSSLTransportParameters("TLS", m.cipherSuites.toArray)
+      } else {
+        new TSSLTransportParameters()
+      }
+    params.setKeyStore(
+      m.keyStore.path,
+      m.keyStore.password.orNull,
+      m.keyStore.managerAlgorithm,
+      m.keyStore.storeType)
+    val tServerSocket = TSSLTransportFactory.getServerSocket(port, 0, bindAddr, params)
     try {
-      configure(serverSocket, m)
+      val serverSocket = tServerSocket.getServerSocket.asInstanceOf[SSLServerSocket]
+      serverSocket.setEnabledProtocols(m.protocols.toArray)
       info("Engine TLS listener enabled protocols: " +
         serverSocket.getEnabledProtocols.mkString(","))
-      new TServerSocket(serverSocket)
+      tServerSocket
     } catch {
       case e: Throwable =>
-        Try(serverSocket.close())
+        Try(tServerSocket.close())
         throw e
-    }
-  }
-
-  private def configure(serverSocket: SSLServerSocket, m: EngineSslServerMaterial): Unit = {
-    serverSocket.setEnabledProtocols(m.protocols.toArray)
-    if (m.cipherSuites.nonEmpty) {
-      serverSocket.setEnabledCipherSuites(m.cipherSuites.toArray)
     }
   }
 
@@ -319,70 +307,61 @@ object EngineSslUtils extends Logging {
   }
 
   /**
-   * Open a TLS connection to an engine and complete the handshake, verifying the engine
-   * certificate chain and its host name. The returned socket is open, so a SASL transport
-   * wrapped around it does not open it again.
+   * Open a TLS connection to an engine with Thrift, which verifies the engine certificate chain
+   * and its host name, then restrict it to the protocols and cipher suites of the policy and
+   * complete the handshake here, so that a failure is explained. The returned socket is open,
+   * so a SASL transport wrapped around it does not open it again.
    *
    * @param socketTimeoutMs the read timeout once the connection is established, 0 for none
-   * @param connectTimeoutMs bounds both the TCP connect and the TLS handshake
+   * @param handshakeTimeoutMs bounds the TLS handshake; the TCP connect has the OS timeout
    */
   def openClientSocket(
       ctx: EngineSslClientContext,
       host: String,
       port: Int,
       socketTimeoutMs: Int,
-      connectTimeoutMs: Int,
+      handshakeTimeoutMs: Int,
       maxMessageSize: Int): TSocket = {
-    val raw = new Socket()
-    try {
-      raw.connect(new InetSocketAddress(host, port), connectTimeoutMs)
-      raw.setSoTimeout(connectTimeoutMs)
-    } catch {
-      // the ConnectException cause is kept, the server retries on 'Connection refused'
-      case e: IOException =>
-        Try(raw.close())
-        throw new TTransportException(TTransportException.NOT_OPEN, e)
+    // the ConnectException cause is kept, the server retries on 'Connection refused'
+    val tSocket = ctx.trustStore match {
+      case Some(store) =>
+        val params = new TSSLTransportParameters()
+        params.setTrustStore(
+          store.path,
+          store.password.orNull,
+          store.managerAlgorithm,
+          store.storeType)
+        TSSLTransportFactory.getClientSocket(host, port, handshakeTimeoutMs, params)
+      case None =>
+        TSSLTransportFactory.getClientSocket(host, port, handshakeTimeoutMs)
     }
-
-    val ssl =
-      try {
-        val socket = ctx.socketFactory
-          .createSocket(raw, ctx.expectedHostname.getOrElse(host), port, true)
-          .asInstanceOf[SSLSocket]
-        val params = socket.getSSLParameters
-        // a fingerprint trust manager is an extended one, which the JVM leaves the host to
-        params.setEndpointIdentificationAlgorithm("HTTPS")
-        if (ctx.protocols.nonEmpty) params.setProtocols(ctx.protocols.toArray)
-        if (ctx.cipherSuites.nonEmpty) params.setCipherSuites(ctx.cipherSuites.toArray)
-        socket.setSSLParameters(params)
-        socket.startHandshake()
-        socket.setSoTimeout(socketTimeoutMs)
-        socket
-      } catch {
-        case e: IOException =>
-          Try(raw.close())
-          throw new TTransportException(
-            TTransportException.NOT_OPEN,
-            describeHandshakeFailure(e, host, port, ctx, connectTimeoutMs),
-            e)
-        case e: Throwable =>
-          Try(raw.close())
-          throw e
-      }
-
+    val ssl = tSocket.getSocket.asInstanceOf[SSLSocket]
     try {
-      val tSocket = new TSocket(ssl)
-      // the relocated Thrift only has TSocket(Socket), which takes a default TConfiguration
-      val tConf = tSocket.getConfiguration
-      tConf.setMaxMessageSize(maxMessageSize)
-      // A SASL frame carries a whole message, and Thrift rejects frames above the max frame size.
-      tConf.setMaxFrameSize(math.max(tConf.getMaxFrameSize, tConf.getMaxMessageSize))
-      tSocket
+      val params = ssl.getSSLParameters
+      params.setEndpointIdentificationAlgorithm("HTTPS")
+      if (ctx.protocols.nonEmpty) params.setProtocols(ctx.protocols.toArray)
+      if (ctx.cipherSuites.nonEmpty) params.setCipherSuites(ctx.cipherSuites.toArray)
+      ssl.setSSLParameters(params)
+      ssl.startHandshake()
+      ssl.setSoTimeout(socketTimeoutMs)
     } catch {
+      case e: IOException =>
+        Try(tSocket.close())
+        throw new TTransportException(
+          TTransportException.NOT_OPEN,
+          describeHandshakeFailure(e, host, port, ctx, handshakeTimeoutMs),
+          e)
       case e: Throwable =>
-        Try(ssl.close())
+        Try(tSocket.close())
         throw e
     }
+
+    // the relocated Thrift only has TSocket(Socket), which takes a default TConfiguration
+    val tConf = tSocket.getConfiguration
+    tConf.setMaxMessageSize(maxMessageSize)
+    // A SASL frame carries a whole message, and Thrift rejects frames above the max frame size.
+    tConf.setMaxFrameSize(math.max(tConf.getMaxFrameSize, tConf.getMaxMessageSize))
+    tSocket
   }
 
   /** A message that names the likely cause of a failed TLS handshake and the key to fix. */
@@ -406,11 +385,8 @@ object EngineSslUtils extends Logging {
       } else if (has(classOf[CertificateNotYetValidException])) {
         "the engine certificate is not yet valid"
       } else if (mentions("No subject alternative") || mentions("No name matching")) {
-        s"the engine certificate does not match ${ctx.expectedHostname.getOrElse(host)}; add " +
-          "it to the subject alternative names of the engine certificate or set " +
-          ENGINE_SSL_EXPECTED_HOSTNAME.key
-      } else if (mentions(EngineCertificate.NOT_PUBLISHED_MESSAGE)) {
-        "the engine certificate is not the one the engine published in service discovery"
+        s"the engine certificate does not match $host; add it to the subject alternative " +
+          "names of the engine certificate"
       } else if (has(classOf[CertPathBuilderException]) ||
         has(classOf[CertPathValidatorException]) || mentions("PKIX")) {
         s"the engine certificate is not trusted by ${ctx.trustSource} " +

@@ -101,10 +101,8 @@ class KyuubiEngineSslRollingUpgradeSuite extends KyuubiFunSuite {
       .set("spark.ui.enabled", "false")
       .set("spark.sql.catalogImplementation", "in-memory")
     if (engineSsl) {
-      // Engines register their real host, the servers verify their certificates against a
-      // fixed name instead, which the test certificate covers on any machine.
+      // Engines register their real host, which the test certificate covers on any machine.
       val settings = engineSslServerConf(goodKeyStore) ++ Map(
-        ENGINE_SSL_EXPECTED_HOSTNAME.key -> "localhost",
         CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH -> credentialProviderPath)
       settings.foreach { case (k, v) => conf.set(k, v) }
     } else {

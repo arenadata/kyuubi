@@ -31,8 +31,8 @@ import org.apache.kyuubi.config.KyuubiReservedKeys._
 import org.apache.kyuubi.engine.{EngineProfile, EngineProfileResolver, EngineRef, EngineSslPolicy, KyuubiApplicationManager}
 import org.apache.kyuubi.events.{EventBus, KyuubiSessionEvent}
 import org.apache.kyuubi.ha.HighAvailabilityConf.HA_ENGINE_REF_ID
-import org.apache.kyuubi.ha.client.{DiscoveryClient, ServiceNodeInfo}
 import org.apache.kyuubi.ha.client.DiscoveryClientProvider._
+import org.apache.kyuubi.ha.client.ServiceNodeInfo
 import org.apache.kyuubi.operation.{Operation, OperationHandle}
 import org.apache.kyuubi.operation.log.OperationLog
 import org.apache.kyuubi.service.authentication.InternalSecurityAccessor
@@ -41,7 +41,7 @@ import org.apache.kyuubi.shaded.hive.service.rpc.thrift._
 import org.apache.kyuubi.shaded.thrift.transport.TTransportException
 import org.apache.kyuubi.sql.parser.server.KyuubiParser
 import org.apache.kyuubi.sql.plan.command.RunnableCommand
-import org.apache.kyuubi.util.{EngineSslClientContext, EngineSslUtils, SignUtils}
+import org.apache.kyuubi.util.{EngineSslClientContext, SignUtils}
 
 class KyuubiSessionImpl(
     protocol: TProtocolVersion,
@@ -171,28 +171,9 @@ class KyuubiSessionImpl(
     }
   }
 
-  /**
-   * The trust material to connect to the engine at the given address, None for plaintext. An
-   * engine that created its certificate is only trusted with the fingerprint it published.
-   */
-  private def engineSslContextFor(
-      discoveryClient: DiscoveryClient,
-      hostPort: (String, Int)): Option[EngineSslClientContext] = {
-    val serverConf = sessionManager.getConf
-    if (!_engineSslEnabled) {
-      None
-    } else if (EngineSslUtils.expectsGeneratedCertificates(serverConf)) {
-      val fingerprint = engine.getServiceNode(discoveryClient, hostPort)
-        .flatMap(_.attributes.get(KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT))
-        .getOrElse(throw KyuubiSQLException(
-          s"Engine ${hostPort._1}:${hostPort._2} published no TLS certificate fingerprint in " +
-            s"service discovery, which ${ENGINE_SSL_ENABLED.key} needs without " +
-            s"${ENGINE_SSL_KEYSTORE_PATH.key} and ${ENGINE_SSL_TRUSTSTORE_PATH.key}"))
-      Some(EngineSslUtils.fingerprintClientContext(serverConf, fingerprint))
-    } else {
-      Some(sessionManager.engineSslClientContext)
-    }
-  }
+  /** The trust material to connect to the engine, None for plaintext. */
+  private def engineSslContext: Option[EngineSslClientContext] =
+    if (_engineSslEnabled) Some(sessionManager.engineSslClientContext) else None
 
   private[kyuubi] def openEngineSession(extraEngineLog: Option[OperationLog] = None): Unit =
     handleSessionException {
@@ -255,7 +236,7 @@ class KyuubiSessionImpl(
               } else {
                 Option(password).filter(_.nonEmpty).getOrElse("anonymous")
               }
-            val sslContext = engineSslContextFor(discoveryClient, (host, port))
+            val sslContext = engineSslContext
             engineClient = KyuubiSyncThriftClient.createClient(
               user,
               passwd,
@@ -293,11 +274,7 @@ class KyuubiSessionImpl(
                 if (EngineSslPolicy.supports(sessionConf.get(ENGINE_TYPE))) {
                   Try(engine.getServiceNode(discoveryClient, (host, port)).map(_.attributes))
                     .toOption
-                    .flatMap(EngineSslPolicy.diagnoseMismatch(
-                      engineSsl,
-                      _,
-                      s"$host:$port",
-                      EngineSslUtils.expectsGeneratedCertificates(sessionManager.getConf)))
+                    .flatMap(EngineSslPolicy.diagnoseMismatch(engineSsl, _, s"$host:$port"))
                 } else {
                   None
                 }

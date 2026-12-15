@@ -181,7 +181,7 @@ class TBinaryFrontendServiceEngineSslSuite extends KyuubiFunSuite {
     val settings =
       engineSslConf() + (ENGINE_SSL_DISALLOWED_PROTOCOLS.key -> "SSLv3,TLSv1,TLSv1.1,TLSv1.2")
     withServer(new NoopSslTBinaryFrontendServer, settings) { fe =>
-      val pinned = clientContext.socketFactory.createSocket("localhost", portOf(fe))
+      val pinned = clientContext.sslContext.getSocketFactory.createSocket("localhost", portOf(fe))
         .asInstanceOf[SSLSocket]
       try {
         pinned.setSoTimeout(timeoutMs)
@@ -243,15 +243,6 @@ class TBinaryFrontendServiceEngineSslSuite extends KyuubiFunSuite {
         Some(passwordOf(goodKeyStore)),
         Some(storeTypeOf(goodKeyStore)))))
       withTlsClient(portOf(fe))((client, _) => checkSession(client))
-    }
-  }
-
-  test("without a key store the frontend serves a certificate it created") {
-    val settings = Map(ENGINE_SSL_ENABLED.key -> "true")
-    withServer(new NoopSslTBinaryFrontendServer, settings) { fe =>
-      assert(fe.engineSslEnabled)
-      val material = EngineSslUtils.loadServerMaterial(conf(settings))
-      assert(material.certificateFingerprint.isDefined)
     }
   }
 

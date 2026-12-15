@@ -20,7 +20,6 @@ package org.apache.kyuubi.server.api
 import java.net.{URI, URL}
 import java.util.Locale
 import java.util.regex.Pattern
-import javax.net.ssl.SSLEngine
 import javax.servlet.http.{HttpServletRequest, HttpServletResponse}
 
 import scala.util.Try
@@ -90,12 +89,8 @@ private[api] class EngineUIProxyServlet(
 
   override protected def newHttpClient(): HttpClient = engineSsl match {
     case Some(ssl) =>
-      val sslContextFactory = new SslContextFactory.Client() {
-        // the host also becomes the TLS server name and the name the certificate is verified
-        // against
-        override def newSSLEngine(host: String, port: Int): SSLEngine =
-          super.newSSLEngine(ssl.expectedHostname.getOrElse(host), port)
-      }
+      // the certificate is verified against the host of the engine
+      val sslContextFactory = new SslContextFactory.Client()
       sslContextFactory.setSslContext(ssl.sslContext)
       new HttpClient(sslContextFactory)
     case None => super.newHttpClient()

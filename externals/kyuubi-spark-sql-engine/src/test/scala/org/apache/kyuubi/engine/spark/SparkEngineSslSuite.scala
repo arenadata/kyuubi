@@ -36,7 +36,7 @@ import org.apache.kyuubi.{BoundedCall, KeyStoreTestUtils, Utils}
 import org.apache.kyuubi.KeyStoreTestUtils._
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
-import org.apache.kyuubi.config.KyuubiReservedKeys.{KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT, KYUUBI_ENGINE_CONNECT_URL, KYUUBI_ENGINE_TRANSPORT_SSL}
+import org.apache.kyuubi.config.KyuubiReservedKeys.{KYUUBI_ENGINE_CONNECT_URL, KYUUBI_ENGINE_TRANSPORT_SSL}
 import org.apache.kyuubi.engine.spark.connect.KyuubiEngineTokenServerInterceptor
 import org.apache.kyuubi.engine.spark.events.EngineEvent
 import org.apache.kyuubi.operation.HiveJDBCTestHelper
@@ -108,8 +108,6 @@ class SparkEngineSslSuite extends WithSparkSQLEngine with HiveJDBCTestHelper {
     val frontend = engine.frontendServices.head.asInstanceOf[TBinaryFrontendService]
     assert(frontend.engineSslEnabled)
     assert(frontend.attributes.get(KYUUBI_ENGINE_TRANSPORT_SSL) === Some("true"))
-    // the key store certificate is verified with the trust store, not by a fingerprint
-    assert(frontend.attributes.get(KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT).isEmpty)
   }
 
   test("JDBC over TLS runs a query, a plaintext JDBC connection fails") {

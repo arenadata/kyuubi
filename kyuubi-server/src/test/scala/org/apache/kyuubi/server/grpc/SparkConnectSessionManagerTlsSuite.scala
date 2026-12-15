@@ -37,7 +37,7 @@ import org.apache.kyuubi.KyuubiFunSuite
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
 import org.apache.kyuubi.service.BackendService
-import org.apache.kyuubi.service.authentication.{EngineCertificate, InternalSecurityAccessor}
+import org.apache.kyuubi.service.authentication.InternalSecurityAccessor
 import org.apache.kyuubi.session.{KyuubiSessionImpl, KyuubiSessionManager, SessionHandle, SessionManager}
 import org.apache.kyuubi.shaded.spark.connect.proto.{ConfigRequest, ConfigResponse, SparkConnectServiceGrpc}
 import org.apache.kyuubi.util.{EngineSslClientContext, EngineSslUtils}
@@ -257,7 +257,7 @@ class SparkConnectSessionManagerTlsSuite extends KyuubiFunSuite with MockitoSuga
     }
   }
 
-  test("engine host name is verified, kyuubi.engine.ssl.expected.hostname replaces it") {
+  test("engine host name is verified") {
     withEngine(Some(localhostOnlyKeyStore)) { engine =>
       // the certificate is only valid for the DNS name localhost, not for the loopback address
       val target = s"$loopback:${engine.port}"
@@ -272,14 +272,13 @@ class SparkConnectSessionManagerTlsSuite extends KyuubiFunSuite with MockitoSuga
             e)
       }
 
-      val expectedHostname = serverConf(
-        serverSslConf().toSeq :+ (ENGINE_SSL_EXPECTED_HOSTNAME.key -> "localhost"))
-      withManager(kyuubiSessionManager(expectedHostname), target) { (manager, _) =>
-        val session = manager.getOrOpen("expected-hostname", "john")
-        assert(callConfig(session.channel, "expected-hostname").getSessionId ===
-          "expected-hostname")
-        assert(engine.calls.size === 1)
-        assertTls(engine.calls.peek())
+      val byName = s"localhost:${engine.port}"
+      withManager(kyuubiSessionManager(serverConf(serverSslConf().toSeq)), byName) {
+        (manager, _) =>
+          val session = manager.getOrOpen("by-name", "john")
+          assert(callConfig(session.channel, "by-name").getSessionId === "by-name")
+          assert(engine.calls.size === 1)
+          assertTls(engine.calls.peek())
       }
     }
   }
@@ -326,31 +325,6 @@ class SparkConnectSessionManagerTlsSuite extends KyuubiFunSuite with MockitoSuga
       }
       assert(engine.calls.size === 2)
       assert(engine.calls.asScala.forall(_.sslSession.isEmpty))
-    }
-  }
-
-  test("an engine that created its certificate is trusted by its fingerprint only") {
-    val certificate = EngineCertificate.generate()
-    withKeys(Some(certificate.keyManagerFactory.getKeyManagers)) { engine =>
-      val conf = serverConf(Seq(ENGINE_SSL_ENABLED.key -> "true"))
-      // the certificate names no host, the address does not matter
-      val target = s"$loopback:${engine.port}"
-      val trusting = EngineSslUtils.fingerprintClientContext(conf, certificate.fingerprint)
-      withManager(kyuubiSessionManager(conf), target, Some(trusting)) { (manager, _) =>
-        val session = manager.getOrOpen("fingerprint", "john")
-        assert(callConfig(session.channel, "fingerprint").getSessionId === "fingerprint")
-        assert(engine.calls.size === 1)
-        assertTls(engine.calls.peek())
-      }
-
-      engine.calls.clear()
-      val other =
-        EngineSslUtils.fingerprintClientContext(conf, EngineCertificate.generate().fingerprint)
-      withManager(kyuubiSessionManager(conf), target, Some(other)) { (manager, _) =>
-        val e = expectCallFailure(manager, engine)
-        assert(e.getStatus.getCode === Status.Code.UNAVAILABLE, e)
-        assert(causes(e).exists(_.isInstanceOf[SSLHandshakeException]), e)
-      }
     }
   }
 

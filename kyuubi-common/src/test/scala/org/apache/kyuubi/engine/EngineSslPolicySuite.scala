@@ -20,9 +20,8 @@ package org.apache.kyuubi.engine
 import org.apache.kyuubi.KyuubiFunSuite
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
-import org.apache.kyuubi.config.KyuubiReservedKeys.{KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT, KYUUBI_ENGINE_TRANSPORT_SSL}
+import org.apache.kyuubi.config.KyuubiReservedKeys.KYUUBI_ENGINE_TRANSPORT_SSL
 import org.apache.kyuubi.session.SessionManager
-import org.apache.kyuubi.util.EngineSslUtils
 
 class EngineSslPolicySuite extends KyuubiFunSuite {
 
@@ -38,8 +37,7 @@ class EngineSslPolicySuite extends KyuubiFunSuite {
     ENGINE_SSL_INCLUDE_CIPHER_SUITES,
     ENGINE_SSL_TRUSTSTORE_PATH,
     ENGINE_SSL_TRUSTSTORE_PASSWORD,
-    ENGINE_SSL_TRUSTSTORE_TYPE,
-    ENGINE_SSL_EXPECTED_HOSTNAME)
+    ENGINE_SSL_TRUSTSTORE_TYPE)
 
   private val serverValues = Map(
     ENGINE_SSL_ENABLED.key -> "true",
@@ -51,8 +49,7 @@ class EngineSslPolicySuite extends KyuubiFunSuite {
     ENGINE_SSL_INCLUDE_CIPHER_SUITES.key -> "TLS_AES_128_GCM_SHA256",
     ENGINE_SSL_TRUSTSTORE_PATH.key -> "/etc/security/truststore.p12",
     ENGINE_SSL_TRUSTSTORE_PASSWORD.key -> "truststore-secret",
-    ENGINE_SSL_TRUSTSTORE_TYPE.key -> "PKCS12",
-    ENGINE_SSL_EXPECTED_HOSTNAME.key -> "engine.example.com")
+    ENGINE_SSL_TRUSTSTORE_TYPE.key -> "PKCS12")
 
   private def engineSslSettings(kyuubiConf: KyuubiConf): Map[String, String] =
     kyuubiConf.getAll.filter { case (key, _) => EngineSslPolicy.isEngineSslKey(key) }
@@ -136,10 +133,9 @@ class EngineSslPolicySuite extends KyuubiFunSuite {
       ENGINE_SSL_INCLUDE_CIPHER_SUITES.key -> "TLS_AES_128_GCM_SHA256"))
     assert(sessionConf.get(ENGINE_SHARE_LEVEL) === "USER")
     assert(sessionConf.getOption(SPARK_CONNECT_SSL_ENABLED) === Some("true"))
-    // no secret, trust store or expected host name ever reaches the engine
+    // no secret or trust store ever reaches the engine
     assert(!sessionConf.getAll.values.exists(_.contains("secret")))
     assert(sessionConf.getOption(ENGINE_SSL_TRUSTSTORE_TYPE.key).isEmpty)
-    assert(sessionConf.getOption(ENGINE_SSL_EXPECTED_HOSTNAME.key).isEmpty)
   }
 
   test("applyTo only forwards keys the server sets explicitly") {
@@ -230,36 +226,9 @@ class EngineSslPolicySuite extends KyuubiFunSuite {
       ENGINE_SECURITY_ENABLED.key -> "true")
     assert(EngineSslPolicy.startupWarnings(clean).isEmpty)
 
-    // engines that create their certificates are trusted by fingerprint, not by a trust store
-    val generated = conf(ENGINE_SSL_ENABLED.key -> "true", ENGINE_SECURITY_ENABLED.key -> "true")
-    assert(EngineSslPolicy.startupWarnings(generated).isEmpty)
-  }
-
-  test("diagnoseMismatch tells key store engines and engines with their own certificate apart") {
-    val hostPort = "engine-host:18000"
-    val keyStoreEngine = Map(KYUUBI_ENGINE_TRANSPORT_SSL -> "true")
-    val generatedEngine = keyStoreEngine + (KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT -> "abc")
-
-    assert(EngineSslPolicy.diagnoseMismatch(true, Some(generatedEngine), hostPort, true).isEmpty)
-    assert(EngineSslPolicy.diagnoseMismatch(true, Some(keyStoreEngine), hostPort, false).isEmpty)
-
-    val expectGenerated =
-      EngineSslPolicy.diagnoseMismatch(true, Some(keyStoreEngine), hostPort, true)
-    assert(expectGenerated.exists(_.contains(s"Engine $hostPort serves TLS with a key store")))
-    assert(expectGenerated.exists(_.contains("deregistering")))
-
-    val expectKeyStore =
-      EngineSslPolicy.diagnoseMismatch(true, Some(generatedEngine), hostPort, false)
-    assert(expectKeyStore.exists(_.contains("with a certificate it created")))
-    assert(expectKeyStore.exists(_.contains(ENGINE_SSL_TRUSTSTORE_PATH.key)))
-  }
-
-  test("a server without key store and trust store expects engines to create certificates") {
-    assert(EngineSslUtils.expectsGeneratedCertificates(conf(ENGINE_SSL_ENABLED.key -> "true")))
-    assert(!EngineSslUtils.expectsGeneratedCertificates(
-      conf(ENGINE_SSL_KEYSTORE_PATH.key -> "/etc/security/engine.p12")))
-    // key stores configured on the engine side, verified with the server trust store
-    assert(!EngineSslUtils.expectsGeneratedCertificates(
-      conf(ENGINE_SSL_TRUSTSTORE_PATH.key -> "/etc/security/truststore.p12")))
+    // without a trust store, engine certificates are verified against the JVM defaults
+    val defaultTrust = conf(ENGINE_SSL_ENABLED.key -> "true", ENGINE_SECURITY_ENABLED.key -> "true")
+    assert(EngineSslPolicy.startupWarnings(defaultTrust).exists(
+      _.contains(s"${ENGINE_SSL_TRUSTSTORE_PATH.key} is not set")))
   }
 }

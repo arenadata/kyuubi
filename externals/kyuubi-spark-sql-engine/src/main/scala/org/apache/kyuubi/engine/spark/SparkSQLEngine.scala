@@ -413,11 +413,7 @@ object SparkSQLEngine extends Logging {
       }
       val material = EngineSslUtils.loadServerMaterial(resolveConf)
       engineSslMaterial = Some(material)
-      if (material.certificateFingerprint.isDefined) {
-        info("Created the engine TLS certificate")
-      } else {
-        info(s"Loaded the engine TLS key store ${kyuubiConf.get(ENGINE_SSL_KEYSTORE_PATH).orNull}")
-      }
+      info(s"Loaded the engine TLS key store ${kyuubiConf.get(ENGINE_SSL_KEYSTORE_PATH).orNull}")
     }
   }
 

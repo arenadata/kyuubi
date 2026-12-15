@@ -111,9 +111,7 @@ class SparkTBinaryFrontendService(
     // only TLS engines carry the transport attribute, so plaintext engines keep their node name
     val transportAttributes =
       if (engineSslEnabled) {
-        Map(KYUUBI_ENGINE_TRANSPORT_SSL -> "true") ++
-          engineSslMaterial.flatMap(_.certificateFingerprint)
-            .map(KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT -> _)
+        Map(KYUUBI_ENGINE_TRANSPORT_SSL -> "true")
       } else {
         Map.empty
       }

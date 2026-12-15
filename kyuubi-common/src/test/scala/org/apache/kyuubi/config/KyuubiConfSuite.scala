@@ -301,8 +301,7 @@ class KyuubiConfSuite extends KyuubiFunSuite {
     ENGINE_SSL_INCLUDE_CIPHER_SUITES,
     ENGINE_SSL_TRUSTSTORE_PATH,
     ENGINE_SSL_TRUSTSTORE_PASSWORD,
-    ENGINE_SSL_TRUSTSTORE_TYPE,
-    ENGINE_SSL_EXPECTED_HOSTNAME)
+    ENGINE_SSL_TRUSTSTORE_TYPE)
 
   test("engine TLS configuration defaults") {
     val conf = KyuubiConf(false)
@@ -316,19 +315,6 @@ class KyuubiConfSuite extends KyuubiFunSuite {
     assert(conf.get(ENGINE_SSL_TRUSTSTORE_PATH).isEmpty)
     assert(conf.get(ENGINE_SSL_TRUSTSTORE_PASSWORD).isEmpty)
     assert(conf.get(ENGINE_SSL_TRUSTSTORE_TYPE).isEmpty)
-    assert(conf.get(ENGINE_SSL_EXPECTED_HOSTNAME).isEmpty)
-
-    conf.set(ENGINE_SSL_EXPECTED_HOSTNAME.key, "engine.example.com")
-    assert(conf.get(ENGINE_SSL_EXPECTED_HOSTNAME) === Some("engine.example.com"))
-    conf.set(ENGINE_SSL_EXPECTED_HOSTNAME.key, "localhost")
-    assert(conf.get(ENGINE_SSL_EXPECTED_HOSTNAME) === Some("localhost"))
-    // a port or a space would make every Thrift handshake fail, while gRPC would ignore them
-    val invalidHostnames =
-      Seq("", " ", "*.example.com", "engine.example.com:10009", "engine example.com")
-    invalidHostnames.foreach { invalid =>
-      conf.set(ENGINE_SSL_EXPECTED_HOSTNAME.key, invalid)
-      intercept[IllegalArgumentException](conf.get(ENGINE_SSL_EXPECTED_HOSTNAME))
-    }
   }
 
   test("engine TLS entries are server only and stripped from user defaults") {

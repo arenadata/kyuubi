@@ -89,14 +89,8 @@ class KyuubiSessionManager private (name: String) extends SessionManager(name) {
       // fail fast on an invalid trust store, instead of at the first engine connection
       engineSslClientContext
       EngineSslPolicy.startupWarnings(conf).foreach(warn(_))
-      val certificates =
-        if (EngineSslUtils.expectsGeneratedCertificates(conf)) {
-          "certificates the engines create, trusted by the fingerprint they publish in service " +
-            "discovery, so only Kyuubi and its engines may write there"
-        } else {
-          s"the key store certificates, trusted by ${engineSslClientContext.trustSource}"
-        }
-      info(s"Engine TLS enabled for SPARK_SQL engines, with $certificates")
+      info("Engine TLS enabled for SPARK_SQL engines, with the key store certificates, " +
+        s"trusted by ${engineSslClientContext.trustSource}")
     }
     engineProfileRegistry = EngineProfileRegistry(conf)
     if (conf.isRESTEnabled || conf.isSparkConnectEnabled) {

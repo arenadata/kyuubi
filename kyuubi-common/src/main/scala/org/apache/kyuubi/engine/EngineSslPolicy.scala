@@ -23,8 +23,7 @@ import scala.util.Try
 
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
-import org.apache.kyuubi.config.KyuubiReservedKeys.{KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT, KYUUBI_ENGINE_TRANSPORT_SSL}
-import org.apache.kyuubi.util.EngineSslUtils
+import org.apache.kyuubi.config.KyuubiReservedKeys.KYUUBI_ENGINE_TRANSPORT_SSL
 
 /**
  * Decides, from the Kyuubi server configuration alone, whether the internal connections to an
@@ -37,8 +36,7 @@ object EngineSslPolicy {
   val PREFIXES: Seq[String] = Seq("kyuubi.engine.ssl.", "spark.kyuubi.engine.ssl.")
 
   // What an engine needs to serve TLS. Passwords never go on the engine command line, and the
-  // trust store and the expected host name only matter to the Kyuubi server. Without a key store
-  // path the engine creates its own certificate.
+  // trust store only matters to the Kyuubi server.
   val FORWARDED_KEYS: Seq[String] = Seq(
     ENGINE_SSL_KEYSTORE_PATH.key,
     ENGINE_SSL_KEYSTORE_TYPE.key,
@@ -82,35 +80,21 @@ object EngineSslPolicy {
 
   /**
    * Compare the TLS state an engine advertises in service discovery with what this Kyuubi
-   * server expects. An engine without the attribute is a plaintext engine, and an engine that
-   * created its own certificate publishes its fingerprint.
+   * server expects. An engine without the attribute is a plaintext engine.
    *
    * @param attrs the discovery attributes of the engine, None if its node is gone
-   * @param expectFingerprint whether this server expects engines to create their certificates,
-   *                          see [[EngineSslUtils.expectsGeneratedCertificates]]
    * @return a message explaining the mismatch, None if there is none or it cannot be told
    */
   def diagnoseMismatch(
       expectedTls: Boolean,
       attrs: Option[Map[String, String]],
-      hostPort: String,
-      expectFingerprint: Boolean = false): Option[String] = attrs.flatMap { attributes =>
+      hostPort: String): Option[String] = attrs.flatMap { attributes =>
     val actualTls = attributes.get(KYUUBI_ENGINE_TRANSPORT_SSL).contains("true")
-    val hasFingerprint = attributes.contains(KYUUBI_ENGINE_CERTIFICATE_FINGERPRINT)
-    val relaunch = "deregistering it so a new engine is launched. Make sure every Kyuubi " +
-      "server in the namespace uses the same value"
     if (actualTls != expectedTls) {
       Some(s"Engine $hostPort was started with TLS ${if (actualTls) "on" else "off"} but " +
-        s"this Kyuubi server has ${ENGINE_SSL_ENABLED.key}=$expectedTls; $relaunch and the " +
-        "engine jar supports engine TLS.")
-    } else if (expectedTls && expectFingerprint && !hasFingerprint) {
-      Some(s"Engine $hostPort serves TLS with a key store, but this Kyuubi server has " +
-        s"neither ${ENGINE_SSL_KEYSTORE_PATH.key} nor ${ENGINE_SSL_TRUSTSTORE_PATH.key} and " +
-        s"only trusts engines that create their own certificate; $relaunch.")
-    } else if (expectedTls && !expectFingerprint && hasFingerprint) {
-      Some(s"Engine $hostPort serves TLS with a certificate it created, but this Kyuubi " +
-        s"server has ${ENGINE_SSL_KEYSTORE_PATH.key} or ${ENGINE_SSL_TRUSTSTORE_PATH.key} " +
-        s"and only trusts key store certificates; $relaunch.")
+        s"this Kyuubi server has ${ENGINE_SSL_ENABLED.key}=$expectedTls; deregistering it so " +
+        "a new engine is launched. Make sure every Kyuubi server in the namespace uses the " +
+        "same value and the engine jar supports engine TLS.")
     } else {
       None
     }
@@ -129,8 +113,7 @@ object EngineSslPolicy {
         }
     val tlsEnabled = serverConf.get(ENGINE_SSL_ENABLED)
     val defaultTrust =
-      if (tlsEnabled && !EngineSslUtils.expectsGeneratedCertificates(serverConf) &&
-        serverConf.get(ENGINE_SSL_TRUSTSTORE_PATH).isEmpty) {
+      if (tlsEnabled && serverConf.get(ENGINE_SSL_TRUSTSTORE_PATH).isEmpty) {
         Seq(s"${ENGINE_SSL_ENABLED.key} is true but ${ENGINE_SSL_TRUSTSTORE_PATH.key} is not " +
           "set: engine certificates are verified against the JVM default trust store, so any " +
           "host registered in service discovery that holds a publicly issued certificate for " +

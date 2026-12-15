@@ -131,21 +131,6 @@ class EngineUIProxyTlsSuite extends EngineUIProxySuiteBase {
   }
 }
 
-class EngineUIProxyExpectedHostnameSuite extends EngineUIProxySuiteBase {
-
-  override protected lazy val conf: KyuubiConf =
-    proxyConf.set(ENGINE_SSL_EXPECTED_HOSTNAME, "other.invalid")
-
-  test("verify engine web UIs against the expected host name instead of the target host") {
-    withEngineUI(Some(otherHostKeyStore)) { port =>
-      assert(proxyGet(s"engine-ui/https/localhost:$port/jobs/")._1 === 200)
-    }
-    withEngineUI(Some(goodKeyStore)) { port =>
-      assert(proxyGet(s"engine-ui/https/localhost:$port/jobs/")._1 === 502)
-    }
-  }
-}
-
 class EngineUIProxyDisabledSuite extends EngineUIProxySuiteBase {
 
   override protected lazy val conf: KyuubiConf = KyuubiConf()

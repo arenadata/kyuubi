@@ -170,7 +170,7 @@ class KyuubiOperationWithEngineSslSuite extends WithKyuubiServer with HiveJDBCTe
     Seq(
       Map.empty[String, String] -> Map(ENGINE_SSL_ENABLED.key -> "false"),
       Map(s"spark.${ENGINE_SSL_ENABLED.key}" -> "false") -> Map.empty[String, String],
-      Map.empty[String, String] -> Map(ENGINE_SSL_EXPECTED_HOSTNAME.key -> "attacker.invalid"))
+      Map.empty[String, String] -> Map(ENGINE_SSL_TRUSTSTORE_PATH.key -> "/tmp/attacker.p12"))
       .foreach { case (hiveConfs, hiveVars) =>
         val key = (hiveConfs ++ hiveVars).keys.head
         withSessionConf()(hiveConfs)(hiveVars) {
@@ -205,8 +205,7 @@ class KyuubiOperationWithEngineSslSuite extends WithKyuubiServer with HiveJDBCTe
     Seq(
       ENGINE_SSL_KEYSTORE_PASSWORD,
       ENGINE_SSL_TRUSTSTORE_PATH,
-      ENGINE_SSL_TRUSTSTORE_PASSWORD,
-      ENGINE_SSL_EXPECTED_HOSTNAME).map(_.key).foreach { key =>
+      ENGINE_SSL_TRUSTSTORE_PASSWORD).map(_.key).foreach { key =>
       assert(!command.contains(key))
     }
     val secrets = Seq(

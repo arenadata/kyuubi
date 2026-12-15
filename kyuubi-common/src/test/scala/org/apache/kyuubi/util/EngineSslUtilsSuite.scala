@@ -126,11 +126,12 @@ class EngineSslUtilsSuite extends KyuubiFunSuite {
     }
   }
 
-  test("without a key store path the engine creates its certificate, a missing password fails") {
-    val created =
+  test("a missing key store path or password fails and names the setting") {
+    val noPath = intercept[IllegalArgumentException] {
       EngineSslUtils.loadServerMaterial(conf(engineSslConf() - ENGINE_SSL_KEYSTORE_PATH.key))
-    assert(created.certificateFingerprint.isDefined)
-    assert(EngineSslUtils.loadServerMaterial(conf(engineSslConf())).certificateFingerprint.isEmpty)
+    }
+    assert(noPath.getMessage.contains(s"${ENGINE_SSL_KEYSTORE_PATH.key} not configured"))
+    assert(noPath.getMessage.contains(s"spark.${ENGINE_SSL_KEYSTORE_PATH.key}"))
 
     val noPassword = intercept[IllegalArgumentException] {
       EngineSslUtils.loadServerMaterial(conf(engineSslConf() - ENGINE_SSL_KEYSTORE_PASSWORD.key))
@@ -240,12 +241,11 @@ class EngineSslUtilsSuite extends KyuubiFunSuite {
     val jvmDefault = EngineSslUtils.loadClientContext(conf(Map.empty))
     assert(jvmDefault.trustSource === EngineSslUtils.JVM_DEFAULT_TRUST_SOURCE)
     assert(jvmDefault.trustManagers.nonEmpty)
-    assert(jvmDefault.expectedHostname.isEmpty)
+    assert(jvmDefault.trustStore.isEmpty)
 
-    val custom = EngineSslUtils.loadClientContext(conf(serverSslConf(jksTrustStore) +
-      (ENGINE_SSL_EXPECTED_HOSTNAME.key -> "engine.example.com")))
+    val custom = EngineSslUtils.loadClientContext(conf(serverSslConf(jksTrustStore)))
     assert(custom.trustSource === jksTrustStore.toString)
-    assert(custom.expectedHostname === Some("engine.example.com"))
+    assert(custom.trustStore.map(_.path) === Some(jksTrustStore.toString))
 
     // the CA of the test material is not in the JVM default trust store
     withTlsServer(goodKeyStore) { port =>
@@ -347,12 +347,7 @@ class EngineSslUtilsSuite extends KyuubiFunSuite {
     withTlsServer(otherHostKeyStore) { port =>
       val e = connectFailure(port)
       assert(e.getMessage.contains("does not match localhost"))
-      assert(e.getMessage.contains(ENGINE_SSL_EXPECTED_HOSTNAME.key))
-
-      val expected = EngineSslUtils.loadClientContext(
-        conf(serverSslConf() + (ENGINE_SSL_EXPECTED_HOSTNAME.key -> "other.invalid")))
-      val socket = connect(port, ctx = expected)
-      socket.close()
+      assert(e.getMessage.contains("subject alternative names"))
     }
 
     withTlsServer(localhostOnlyKeyStore) { port =>

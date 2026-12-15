@@ -22,11 +22,9 @@ import java.time.Duration
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.Pattern
-import javax.net.ssl.SNIHostName
 
 import scala.collection.JavaConverters._
 import scala.collection.immutable.TreeMap
-import scala.util.Try
 import scala.util.matching.Regex
 
 import org.apache.kyuubi.{Logging, Utils}
@@ -3224,12 +3222,8 @@ object KyuubiConf {
       .doc("Whether the Kyuubi server connects to Spark SQL engines over TLS, on the Thrift " +
         "binary and the Spark Connect channel. Engines serve the certificate of " +
         "`kyuubi.engine.ssl.keystore.path`, set on the server or on the engine side, which " +
-        "the server verifies with `kyuubi.engine.ssl.truststore.path`. When the server has " +
-        "neither, each engine creates its own certificate at startup, which the server " +
-        "recognizes by the fingerprint the engine publishes in service discovery, so only " +
-        "Kyuubi and its engines may write there. Service discovery that publishes no engine " +
-        "attributes, like the Kubernetes one, needs key stores. Set it identically on every " +
-        "Kyuubi server in the HA namespace.")
+        "the server verifies with `kyuubi.engine.ssl.truststore.path`. Set it identically " +
+        "on every Kyuubi server in the HA namespace.")
       .version("1.11.1")
       .serverOnly
       .booleanConf
@@ -3238,9 +3232,8 @@ object KyuubiConf {
   val ENGINE_SSL_KEYSTORE_PATH: OptionalConfigEntry[String] =
     buildConf("kyuubi.engine.ssl.keystore.path")
       .doc("Engine key store on the hosts that run the Spark driver. The certificate must " +
-        "match the host the engine registers, or `kyuubi.engine.ssl.expected.hostname` when " +
-        "set. An engine without it creates its own certificate, see " +
-        "`kyuubi.engine.ssl.enabled`.")
+        "match the host the engine registers in service discovery. Required when " +
+        "`kyuubi.engine.ssl.enabled` is true.")
       .version("1.11.1")
       .serverOnly
       .stringConf
@@ -3289,9 +3282,7 @@ object KyuubiConf {
       .doc("A comma-separated list of cipher suites enabled on the engine Thrift listener and " +
         "on the connections of the Kyuubi server to engines, Thrift and Spark Connect. When " +
         "empty, the JVM and gRPC defaults are used. With Spark Connect, the list must include " +
-        "an HTTP/2 cipher suite, e.g. TLS_AES_128_GCM_SHA256. The certificates engines create " +
-        "have EC keys, which TLS 1.2 suites only serve with ECDSA, e.g. " +
-        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.")
+        "an HTTP/2 cipher suite, e.g. TLS_AES_128_GCM_SHA256.")
       .version("1.11.1")
       .serverOnly
       .stringConf
@@ -3325,19 +3316,6 @@ object KyuubiConf {
       .version("1.11.1")
       .serverOnly
       .stringConf
-      .createOptional
-
-  val ENGINE_SSL_EXPECTED_HOSTNAME: OptionalConfigEntry[String] =
-    buildConf("kyuubi.engine.ssl.expected.hostname")
-      .doc("A host name or IPv4 address that the engine key store certificates are verified " +
-        "against instead of the host the engine registers, e.g. for engines that register IP " +
-        "addresses or share one certificate.")
-      .version("1.11.1")
-      .serverOnly
-      .stringConf
-      .checkValue(
-        h => !h.contains("*") && Try(new SNIHostName(h.trim)).isSuccess,
-        "It must be a host name or an IPv4 address, without wildcards, port or spaces.")
       .createOptional
 
   val SESSION_NAME: OptionalConfigEntry[String] =
