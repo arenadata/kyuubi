@@ -19,7 +19,7 @@ package org.apache.kyuubi
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
-import java.security.KeyStore
+import java.security.{KeyStore, PrivateKey}
 import java.security.cert.{Certificate, CertificateFactory}
 import java.util.{Base64, Locale, UUID}
 import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
@@ -136,7 +136,11 @@ object KeyStoreTestUtils {
     register(store, password, storeType)
   }
 
-  /** A key store whose certificate is signed by `ca`, holding the chain up to the CA. */
+  /**
+   * A key store whose certificate is signed by `ca`, holding the chain up to the root of `ca`.
+   *
+   * @param extensions extra keytool `-ext` values of the signed certificate, e.g. bc:c
+   */
   def generateSignedKeyStore(
       dir: Path,
       ca: Path,
@@ -146,7 +150,8 @@ object KeyStoreTestUtils {
       storeType: String = "PKCS12",
       password: String = PASSWORD,
       startDate: String = "-1d",
-      validityDays: Int = 2): Path = {
+      validityDays: Int = 2,
+      extensions: Seq[String] = Nil): Path = {
     val store = newStorePath(dir, alias, storeType)
     keytool(genKeyPairArgs(store, alias, s"CN=$cn", storeType, password): _*)
     val csr = dir.resolve(s"${store.getFileName}.csr")
@@ -182,12 +187,12 @@ object KeyStoreTestUtils {
       "-startdate",
       startDate,
       "-validity",
-      validityDays.toString) ++ sanArgs(sans): _*)
+      validityDays.toString) ++ sanArgs(sans) ++ extensions.flatMap(e => Seq("-ext", e)): _*)
 
-    // replace the self-signed placeholder with the chain [signed certificate, CA]
+    // replace the self-signed placeholder with the chain [signed certificate, CA chain]
     val keyStore = load(store, StoreInfo(password, storeType))
     val signed = withInput(crt)(CertificateFactory.getInstance("X.509").generateCertificate)
-    val chain = Array[Certificate](signed, load(ca, caInfo).getCertificate(CA_ALIAS))
+    val chain = signed +: load(ca, caInfo).getCertificateChain(CA_ALIAS)
     val key = keyStore.getKey(alias, password.toCharArray)
     keyStore.setKeyEntry(alias, key, password.toCharArray, chain)
     save(keyStore, store, password)
@@ -196,21 +201,89 @@ object KeyStoreTestUtils {
     register(store, password, storeType)
   }
 
+  /**
+   * An intermediate CA signed by `root`, holding its key pair under [[CA_ALIAS]] with the chain
+   * up to the root, to sign other key stores.
+   */
+  def generateIntermediateCa(
+      dir: Path,
+      root: Path,
+      cn: String = "Kyuubi Engine SSL Test Intermediate CA"): Path =
+    generateSignedKeyStore(
+      dir,
+      root,
+      alias = CA_ALIAS,
+      cn = cn,
+      sans = Nil,
+      validityDays = 30,
+      extensions = Seq("bc:c"))
+
+  /**
+   * A key store holding `key` with `chain` under `alias`, e.g. for a certificate issued by an
+   * external CA. The key password is the store password unless `keyPassword` is given.
+   */
+  def writeKeyStore(
+      dir: Path,
+      alias: String,
+      key: PrivateKey,
+      chain: Seq[Certificate],
+      storeType: String = "PKCS12",
+      password: String = PASSWORD,
+      keyPassword: Option[String] = None): Path = {
+    val store = newStorePath(dir, alias, storeType)
+    val keyStore = KeyStore.getInstance(storeType)
+    keyStore.load(null, null)
+    keyStore.setKeyEntry(alias, key, keyPassword.getOrElse(password).toCharArray, chain.toArray)
+    save(keyStore, store, password)
+    register(store, password, storeType)
+  }
+
+  /** A trust store of the given type holding the given certificates. */
+  def writeTrustStore(
+      dir: Path,
+      certificates: Seq[Certificate],
+      storeType: String = "PKCS12",
+      password: String = PASSWORD): Path = {
+    val store = newStorePath(dir, "truststore", storeType)
+    val trusted = KeyStore.getInstance(storeType)
+    trusted.load(null, null)
+    certificates.zipWithIndex.foreach { case (certificate, i) =>
+      trusted.setCertificateEntry(s"trusted-$i", certificate)
+    }
+    save(trusted, store, password)
+    register(store, password, storeType)
+  }
+
+  /** The certificate of the key entry of a key store, e.g. of a CA to put in a trust store. */
+  def certificateOf(keyStore: Path): Certificate = {
+    val store = loadKeyStore(keyStore)
+    store.aliases().asScala.find(store.isKeyEntry).map(store.getCertificate)
+      .getOrElse(throw new IllegalArgumentException(s"$keyStore holds no key entry"))
+  }
+
+  /** The private key of the key entry of a key store. */
+  def privateKeyOf(keyStore: Path): PrivateKey = {
+    val store = loadKeyStore(keyStore)
+    val password = passwordOf(keyStore).toCharArray
+    store.aliases().asScala.find(store.isKeyEntry)
+      .map(store.getKey(_, password).asInstanceOf[PrivateKey])
+      .getOrElse(throw new IllegalArgumentException(s"$keyStore holds no key entry"))
+  }
+
+  /** The certificate chain of the key entry of a key store. */
+  def chainOf(keyStore: Path): Seq[Certificate] = {
+    val store = loadKeyStore(keyStore)
+    store.aliases().asScala.find(store.isKeyEntry).map(store.getCertificateChain(_).toSeq)
+      .getOrElse(throw new IllegalArgumentException(s"$keyStore holds no key entry"))
+  }
+
   /** A PKCS12 trust store with the trust anchor of each given key store. */
   def generateTrustStore(dir: Path, certsFrom: Path*): Path =
     generateTrustStore(dir, "PKCS12", certsFrom: _*)
 
   /** A trust store of the given type with the trust anchor of each given key store. */
-  def generateTrustStore(dir: Path, storeType: String, certsFrom: Path*): Path = {
-    val store = newStorePath(dir, "truststore", storeType)
-    val trusted = KeyStore.getInstance(storeType)
-    trusted.load(null, null)
-    certsFrom.zipWithIndex.foreach { case (source, i) =>
-      trusted.setCertificateEntry(s"trusted-$i", trustAnchor(source))
-    }
-    save(trusted, store, PASSWORD)
-    register(store, PASSWORD, storeType)
-  }
+  def generateTrustStore(dir: Path, storeType: String, certsFrom: Path*): Path =
+    writeTrustStore(dir, certsFrom.map(trustAnchor), storeType)
 
   /**
    * The certificate a client has to trust to accept the given key store: the root of its key

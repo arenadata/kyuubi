@@ -17,7 +17,9 @@
 
 package org.apache.kyuubi.it.yarn
 
-import java.nio.file.{Files, Paths}
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path, Paths}
+import java.security.cert.X509Certificate
 import java.sql.{DriverManager, SQLException, Statement}
 import java.util.UUID
 
@@ -26,7 +28,7 @@ import scala.util.control.NonFatal
 
 import org.apache.hadoop.security.alias.CredentialProviderFactory
 
-import org.apache.kyuubi.{BoundedCall, KeyStoreTestUtils, KYUUBI_VERSION, KyuubiFunSuite, Utils}
+import org.apache.kyuubi.{BoundedCall, KeyStoreTestUtils, KYUUBI_VERSION, KyuubiFunSuite, OpenBaoClient, OpenBaoTestUtils, Utils}
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
 import org.apache.kyuubi.config.KyuubiReservedKeys.{KYUUBI_ENGINE_ID, KYUUBI_ENGINE_TRANSPORT_SSL}
@@ -38,10 +40,14 @@ import org.apache.kyuubi.it.yarn.KerberizedYarnCluster._
 /**
  * Engine TLS on the kerberized YARN cluster of [[KerberizedYarnCluster]]. Spark SQL engines run
  * in YARN cluster mode on the NodeManager, as the session user that the Kyuubi server
- * impersonates with its Kerberos credentials. The engine key store exists on the NodeManager
- * only, and its password only in a JCEKS credential store on HDFS that the engine users may
- * read, so neither the Kyuubi servers nor the engine command line carry it. The Kyuubi servers
- * read the password of their trust store from the same credential store.
+ * impersonates with its Kerberos credentials.
+ *
+ * OpenBao manages the certificates and the trust store password: its PKI issues the NodeManager
+ * certificate from an intermediate CA, and the Kyuubi servers trust its root CA with a trust
+ * store whose password is in OpenBao KV, read through a `vault://` credential provider with the
+ * token of a systemd credential. The engine key store exists on the NodeManager only, and its
+ * password only in a JCEKS credential store on HDFS that the engine users may read, so neither
+ * the Kyuubi servers nor the engine command line carry it.
  *
  * Two Kyuubi servers share the cluster: one serves the regular cases, the other has a key store
  * path that exists on the Kyuubi server host but not on the NodeManager.
@@ -71,7 +77,16 @@ class EngineSslOnKerberizedYarnSuite extends KyuubiFunSuite {
   private val credentialStore = "/kyuubi/engine-ssl.jceks"
 
   private val keyStorePassword = s"engine-key-store-${UUID.randomUUID()}"
-  private var trustStorePassword: String = _
+  private val trustStorePassword = s"engine-trust-store-${UUID.randomUUID()}"
+
+  private val openBaoRootToken = s"root-${UUID.randomUUID()}"
+  private val openBaoTrustStore = s"$sslDir/openbao-ca.jks"
+  private val kvMount = "kv"
+  private val kvPath = "kyuubi"
+  // a systemd credential of the Kyuubi service, as set up by LoadCredential=
+  private val credentialsDirectory = "/run/credentials/kyuubi"
+  private var serverToken: String = _
+  private var issuedCertificate: X509Certificate = _
 
   private var cluster: KerberizedYarnCluster = _
   private var tlsServer: ClusterContainer = _
@@ -82,29 +97,20 @@ class EngineSslOnKerberizedYarnSuite extends KyuubiFunSuite {
     val build = KyuubiBuild.locate()
     val dir = Utils.createDirectory(System.getProperty("java.io.tmpdir"), "kerberized-yarn")
     val material = Files.createDirectories(dir.resolve("material"))
-    val ca = KeyStoreTestUtils.generateCa(material)
-    val keyStore = KeyStoreTestUtils.generateSignedKeyStore(
-      material,
-      ca,
-      alias = "engine",
-      cn = HOST,
-      sans = Seq(s"dns:$HOST", "ip:127.0.0.1"),
-      password = keyStorePassword)
-    val trust = KeyStoreTestUtils.generateTrustStore(material, ca)
-    trustStorePassword = KeyStoreTestUtils.passwordOf(trust)
     val credentials = Paths.get(KeyStoreTestUtils.createCredentialProvider(
       material,
-      ENGINE_SSL_KEYSTORE_PASSWORD.key -> keyStorePassword,
-      ENGINE_SSL_TRUSTSTORE_PASSWORD.key -> trustStorePassword).stripPrefix("jceks://file"))
+      ENGINE_SSL_KEYSTORE_PASSWORD.key -> keyStorePassword).stripPrefix("jceks://file"))
 
     cluster = new KerberizedYarnCluster(
       dir,
       build,
       userGroups,
-      nodeManagerFiles = Map(engineKeyStore -> keyStore),
+      nodeManagerFiles = Map.empty,
       kyuubiPorts = Seq(tlsPort, misconfiguredPort))
     try {
       cluster.start()
+      val (keyStore, trust, caPemFile, openBaoCa, tokenFile) = setUpOpenBao(material)
+      cluster.copyFile(cluster.nodeManager, keyStore, engineKeyStore)
       cluster.copyFile(cluster.nameNode, credentials, "/tmp/engine-ssl.jceks")
       cluster.asAdmin(
         cluster.nameNode,
@@ -114,16 +120,23 @@ class EngineSslOnKerberizedYarnSuite extends KyuubiFunSuite {
           s"hdfs dfs -put -f /tmp/engine-ssl.jceks $credentialStore",
           s"hdfs dfs -chgrp $engineUsers $credentialStore",
           s"hdfs dfs -chmod 640 $credentialStore").mkString(" && "))
+      val serverFiles = Map(
+        trustStore -> trust,
+        openBaoTrustStore -> openBaoCa,
+        s"$credentialsDirectory/vault-token" -> tokenFile)
+      val serverEnv = Map("CREDENTIALS_DIRECTORY" -> credentialsDirectory)
       tlsServer = cluster.startKyuubiServer(
         "kyuubi-tls",
         tlsPort,
         serverConf(tlsNamespace, engineKeyStore),
-        Map(trustStore -> trust, caPem -> KeyStoreTestUtils.exportPem(ca)))
+        serverFiles + (caPem -> caPemFile),
+        serverEnv)
       misconfiguredServer = cluster.startKyuubiServer(
         "kyuubi-misconfigured",
         misconfiguredPort,
         serverConf(misconfiguredNamespace, kyuubiHostOnlyKeyStore),
-        Map(trustStore -> trust, kyuubiHostOnlyKeyStore -> keyStore))
+        serverFiles + (kyuubiHostOnlyKeyStore -> keyStore),
+        serverEnv)
     } catch {
       case NonFatal(e) =>
         cluster.stop()
@@ -131,6 +144,59 @@ class EngineSslOnKerberizedYarnSuite extends KyuubiFunSuite {
     }
     // after the containers, so that the thread audit skips the long-living Testcontainers threads
     super.beforeAll()
+  }
+
+  /**
+   * Set up OpenBao as an operator would: a root and an intermediate CA, a role issuing host
+   * certificates, the trust store password in KV and a token that may only read it. Returns
+   * the NodeManager key store, the Kyuubi trust store, the root CA as PEM, the trust store of
+   * the OpenBao listener and the token file of the Kyuubi servers.
+   */
+  private def setUpOpenBao(material: Path): (Path, Path, Path, Path, Path) = {
+    val openBao = cluster.startOpenBao(openBaoRootToken)
+    val listenerCa = material.resolve("openbao-listener-ca.pem")
+    openBao.copyFileFromContainer(OpenBaoTestUtils.DEV_TLS_CA, listenerCa.toString)
+    val bao = new OpenBaoClient(s"https://$HOST:$OPENBAO_PORT", openBaoRootToken, Some(listenerCa))
+
+    bao.enableSecretsEngine("pki_root", "pki")
+    val rootCa = bao.generateRootCa("pki_root", "ADH Test Root CA")
+    bao.enableSecretsEngine("pki_hosts", "pki")
+    bao.generateIntermediateCa("pki_hosts", "pki_root", "ADH Test Host CA")
+    bao.createServerRole("pki_hosts", "cluster-host")
+    val issued = bao.issue(
+      "pki_hosts",
+      "cluster-host",
+      HOST,
+      Seq(s"dns:$HOST", "ip:127.0.0.1"),
+      ttl = "72h")
+    issuedCertificate = issued.certificate
+    val keyStore = issued.writeKeyStore(material, password = keyStorePassword)
+
+    val trust =
+      KeyStoreTestUtils.writeTrustStore(material, Seq(rootCa), password = trustStorePassword)
+    val caPemFile = Files.write(
+      material.resolve("ca.pem"),
+      OpenBaoTestUtils.toPem(rootCa).getBytes(StandardCharsets.US_ASCII))
+    val openBaoCa = KeyStoreTestUtils.writeTrustStore(
+      material,
+      OpenBaoTestUtils.parseCertificates(
+        new String(Files.readAllBytes(listenerCa), StandardCharsets.US_ASCII)),
+      storeType = "JKS")
+
+    bao.enableSecretsEngine(kvMount, "kv", version = Some(2))
+    bao.putSecret(
+      kvMount,
+      s"$kvPath/${ENGINE_SSL_TRUSTSTORE_PASSWORD.key}",
+      Map("value" -> trustStorePassword))
+    bao.writePolicy(
+      "kyuubi-server",
+      s"""path "$kvMount/data/$kvPath/*" { capabilities = ["read"] }
+         |path "$kvMount/metadata/$kvPath/*" { capabilities = ["read", "list"] }
+         |""".stripMargin)
+    serverToken = bao.createToken(Seq("kyuubi-server"))
+    val tokenFile =
+      Files.write(material.resolve("vault-token"), serverToken.getBytes(StandardCharsets.US_ASCII))
+    (keyStore, trust, caPemFile, openBaoCa, tokenFile)
   }
 
   override def afterAll(): Unit = {
@@ -153,8 +219,14 @@ class EngineSslOnKerberizedYarnSuite extends KyuubiFunSuite {
     ENGINE_SSL_KEYSTORE_TYPE.key -> "PKCS12",
     ENGINE_SSL_TRUSTSTORE_PATH.key -> trustStore,
     ENGINE_SSL_TRUSTSTORE_TYPE.key -> "PKCS12",
-    CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH ->
-      s"jceks://hdfs@$HOST:$NAME_NODE_PORT$credentialStore")
+    // The engines find their key store password in the JCEKS store and never ask OpenBao. The
+    // Kyuubi servers find no trust store password there and read it from OpenBao KV.
+    CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH -> (
+      s"jceks://hdfs@$HOST:$NAME_NODE_PORT$credentialStore," +
+        s"vault://$HOST:$OPENBAO_PORT/$kvMount/$kvPath"),
+    "hadoop.security.credential.vault.ssl.truststore.location" -> openBaoTrustStore,
+    "hadoop.security.credential.vault.ssl.truststore.password" -> KeyStoreTestUtils.PASSWORD,
+    "hadoop.security.credential.vault.ssl.truststore.type" -> "JKS")
 
   // an engine launch in YARN cluster mode takes minutes on an emulated amd64 image
   private def withStatement[T](port: Int, user: String)(f: Statement => T): T =
@@ -226,6 +298,14 @@ class EngineSslOnKerberizedYarnSuite extends KyuubiFunSuite {
       s"openssl s_client -connect ${engine.instance} -servername ${engine.host} $verifyHost " +
         s"-CAfile $caPem -verify_return_error -brief < /dev/null")
     assert(handshake.contains("Verification: OK"), handshake)
+    // the certificate OpenBao issued for the NodeManager host
+    val served = cluster.bash(
+      tlsServer,
+      s"openssl s_client -connect ${engine.instance} -showcerts < /dev/null 2>/dev/null | " +
+        "openssl x509 -noout -serial")
+    assert(
+      BigInt(served.trim.stripPrefix("serial="), 16) === BigInt(issuedCertificate.getSerialNumber),
+      served)
   }
 
   test("a second session reuses the TLS engine, which reads and writes kerberized HDFS") {
@@ -265,13 +345,26 @@ class EngineSslOnKerberizedYarnSuite extends KyuubiFunSuite {
       yarnDirs: _*)
     assert(launchConf.exists(_.endsWith("__spark_conf__.properties")), launchConf)
 
-    Seq(keyStorePassword, trustStorePassword).foreach { secret =>
+    Seq(keyStorePassword, trustStorePassword, serverToken).foreach { secret =>
       assert(cluster.filesContaining(cluster.nodeManager, secret, yarnDirs: _*) === Nil)
       assert(cluster.filesContaining(tlsServer, secret, KYUUBI_TMP) === Nil)
       Seq(tlsServer, cluster.nodeManager, cluster.resourceManager).foreach { container =>
         assert(!container.getLogs.contains(secret))
       }
     }
+  }
+
+  test("the Kyuubi server reads the trust store password from OpenBao, with its own token") {
+    val kyuubiConfDir = s"${KerberizedYarnCluster.KYUUBI_HOME}/conf"
+    // neither the Kyuubi configuration nor the JCEKS store holds it
+    assert(cluster.filesContaining(tlsServer, trustStorePassword, kyuubiConfDir) === Nil)
+    val aliases = cluster.asAdmin(
+      cluster.nameNode,
+      s"hadoop credential list -provider jceks://hdfs@$HOST:$NAME_NODE_PORT$credentialStore")
+    assert(!aliases.contains(ENGINE_SSL_TRUSTSTORE_PASSWORD.key), aliases)
+    // the token is only in the systemd credential of the Kyuubi service
+    assert(cluster.filesContaining(tlsServer, serverToken, kyuubiConfDir) === Nil)
+    assert(tlsServer.getLogs.contains(s"trusted by $trustStore"))
   }
 
   test("a session user who cannot read the credential store on HDFS gets no engine") {

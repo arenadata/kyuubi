@@ -37,7 +37,7 @@ import org.testcontainers.images.RemoteDockerImage
 import org.testcontainers.images.builder.{ImageFromDockerfile, Transferable}
 import org.testcontainers.utility.{DockerImageName, MountableFile}
 
-import org.apache.kyuubi.{Logging, Utils}
+import org.apache.kyuubi.{Logging, OpenBaoTestUtils, Utils}
 import org.apache.kyuubi.it.yarn.KerberizedYarnCluster._
 
 /**
@@ -52,6 +52,9 @@ import org.apache.kyuubi.it.yarn.KerberizedYarnCluster._
  * visible to a Kyuubi server, as on a real cluster. Spark engines run as YARN containers of the
  * NodeManager, with the Java 17 runtime of the NodeManager image and the mounted Spark
  * distribution.
+ *
+ * An OpenBao dev server can join the cluster too, listening with TLS on [[OPENBAO_PORT]], also
+ * published to the test JVM.
  *
  * The keytabs and the output of every container are kept under `directory`. When the cluster
  * stops, the YARN container logs and the engine launch logs of the Kyuubi servers are copied
@@ -163,7 +166,8 @@ class KerberizedYarnCluster(
       name: String,
       port: Int,
       conf: Map[String, String],
-      files: Map[String, Path]): ClusterContainer = {
+      files: Map[String, Path],
+      env: Map[String, String] = Map.empty): ClusterContainer = {
     require(kyuubiPorts.contains(port), s"Port $port is not published, use one of $kyuubiPorts")
     val container = joinNetwork(new ClusterContainer(kyuubiImage))
       .withEnv("KYUUBI_HOME", KYUUBI_HOME)
@@ -204,7 +208,24 @@ class KerberizedYarnCluster(
         MountableFile.forHostPath(source, READABLE_FILE_MODE),
         target)
     }
+    env.foreach { case (k, v) => container.withEnv(k, v) }
     startContainer(name, container)
+  }
+
+  /**
+   * Start an OpenBao dev server with the given root token, listening with TLS on
+   * [[OPENBAO_PORT]] with a certificate for localhost. Its CA certificate is at
+   * [[OpenBaoTestUtils.DEV_TLS_CA]] in the container.
+   */
+  def startOpenBao(rootToken: String): ClusterContainer = {
+    val container = joinNetwork(new ClusterContainer(
+      new RemoteDockerImage(DockerImageName.parse(OpenBaoTestUtils.IMAGE))))
+      .withCreateContainerCmdModifier(new Consumer[CreateContainerCmd] {
+        override def accept(cmd: CreateContainerCmd): Unit = cmd.withEntrypoint("sh")
+      })
+      .withCommand(OpenBaoTestUtils.devServerCommand(rootToken, s"0.0.0.0:$OPENBAO_PORT"): _*)
+      .waitingFor(logMessage(OpenBaoTestUtils.READY_LOG_REGEX))
+    startContainer("openbao", container)
   }
 
   /** Stop all containers, after copying the YARN and engine launch logs to the log directory. */
@@ -265,7 +286,8 @@ class KerberizedYarnCluster(
         override def accept(cmd: CreateContainerCmd): Unit = cmd.withHostName(HOST)
       })
       .waitingFor(logMessage(".*Key Distribution Center ready.*"))
-    kdc.setPortBindings((kyuubiPorts :+ ZOOKEEPER_PORT).map(p => s"$p:$p").asJava)
+    kdc.setPortBindings(
+      (kyuubiPorts :+ ZOOKEEPER_PORT :+ OPENBAO_PORT).map(p => s"$p:$p").asJava)
     startContainer("kdc", kdc)
     networkMode = s"container:${kdc.getContainerId}"
   }
@@ -509,6 +531,7 @@ object KerberizedYarnCluster {
   val KDC_PORT = 10088
   val NAME_NODE_PORT = 8020
   val ZOOKEEPER_PORT = 12181
+  val OPENBAO_PORT = 18200
   val FS_URI = s"hdfs://$HOST:$NAME_NODE_PORT"
 
   val NAME_NODE_PRINCIPAL = s"nn/$HOST@$REALM"
