@@ -20,9 +20,11 @@ package org.apache.kyuubi.session
 import java.util.Base64
 
 import scala.collection.JavaConverters._
+import scala.util.Try
 
 import org.apache.kyuubi.KyuubiSQLException
 import org.apache.kyuubi.client.KyuubiSyncThriftClient
+import org.apache.kyuubi.config.ConfigEntry
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
 import org.apache.kyuubi.config.KyuubiConf.EngineOpenOnFailure._
@@ -66,8 +68,9 @@ class KyuubiSessionImpl(
       normalizedConf)
 
   /**
-   * The client's session settings without [[KyuubiSessionImpl.SERVER_ONLY_CONF_KEYS]]: those
-   * come only from the server configuration (defaults, user defaults, engine profiles).
+   * The client's session settings without the unconditionally server-only keys (see
+   * [[KyuubiSessionImpl.SERVER_ONLY_CONF_KEYS]]): those come only from the server
+   * configuration (defaults, user defaults, engine profiles).
    */
   private val clientConf: Map[String, String] = {
     val (dropped, kept) = KyuubiSessionImpl.partitionServerOnly(normalizedConf)
@@ -77,17 +80,22 @@ class KyuubiSessionImpl(
     kept
   }
 
-  private[kyuubi] val optimizedConf: Map[String, String] = {
-    val confOverlay = sessionManager.sessionConfAdvisor.map(_.getConfOverlay(
+  // the advisor is consulted once and sees the client conf without the server-only keys:
+  // an echoing plugin then cannot hand a dropped key back, and a refreshed plugin cache
+  // cannot produce a different overlay within one session; a null advisor result keeps the
+  // upstream behavior of falling back to the client conf
+  private[kyuubi] val confOverlay: Option[Map[String, String]] =
+    Option(sessionManager.sessionConfAdvisor.map(_.getConfOverlay(
       user,
-      normalizedConf.asJava).asScala).reduce(_ ++ _)
-    val mergedConf =
-      if (confOverlay != null) {
-        clientConf ++ confOverlay
-      } else {
+      clientConf.asJava).asScala).reduce(_ ++ _)).map(_.toMap)
+
+  private[kyuubi] val optimizedConf: Map[String, String] = {
+    val mergedConf = confOverlay match {
+      case Some(overlay) => clientConf ++ overlay
+      case None =>
         warn(s"the server plugin return null value for user: $user, ignore it")
         clientConf
-      }
+    }
     engineProfile match {
       case Some(profile) =>
         // A profile supplies engine type, env, Kyuubi session vars and engine-native config as
@@ -99,9 +107,56 @@ class KyuubiSessionImpl(
     }
   }
 
+  // Resolved once in the exact Kyuubi precedence (advisor overlay > client > engine profile
+  // > user/server defaults): the JDBC client settings are only guarded when the session
+  // actually resolves to a JDBC engine with impersonation on. Matched against the raw
+  // client conf - validateAndNormalizeConf has already stripped the `set:hiveconf:` prefixes,
+  // so they cannot bypass it. Values are looked up without the typed `get`: an invalid
+  // client value must surface as this guard's error, not as a constructor failure, which
+  // would leak the SessionLimiter slot taken before createSession.
+  private[kyuubi] val jdbcEngineRequested: Boolean =
+    KyuubiSessionImpl.resolveJdbcEngine(
+      confOverlay.getOrElse(Map.empty),
+      clientConf,
+      engineProfile.map(_.conf),
+      sessionConf.get(ENGINE_TYPE))
+
+  // the server-resolved impersonation flag values, computed once in the Kyuubi precedence;
+  // re-injected into the engine session overlay so a reused or prestarted engine cannot run
+  // in a different impersonation mode than this session expects
+  private[kyuubi] val jdbcImpersonationConf: Map[String, String] =
+    if (jdbcEngineRequested) {
+      Seq(
+        ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED,
+        ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED).map { entry =>
+        entry.key -> KyuubiSessionImpl
+          .resolveServerFlag(
+            confOverlay.getOrElse(Map.empty),
+            engineProfile.map(_.conf),
+            entry,
+            sessionConf.get(entry))
+          .toString
+      }.toMap
+    } else {
+      Map.empty
+    }
+
+  private[kyuubi] val jdbcImpersonationFlags: Seq[String] =
+    jdbcImpersonationConf.filter(_._2 == "true").keys.toSeq.sorted
+
+  private[kyuubi] val forbiddenClientKeys: Set[String] =
+    if (jdbcImpersonationFlags.nonEmpty) {
+      KyuubiSessionImpl.forbiddenJdbcClientKeys(normalizedConf)
+    } else {
+      Set.empty
+    }
+
   optimizedConf.foreach {
     case (USE_CATALOG, _) =>
     case (USE_DATABASE, _) =>
+    case (key, _)
+        if forbiddenClientKeys.contains(
+          key.trim.toLowerCase(java.util.Locale.ROOT)) =>
     case (key, value) => sessionConf.set(key, value)
   }
 
@@ -146,6 +201,16 @@ class KyuubiSessionImpl(
   override def open(): Unit = handleSessionException {
     traceMetricsOnOpen()
 
+    if (forbiddenClientKeys.nonEmpty) {
+      // raised here rather than in the constructor: a constructor throw would leak the
+      // SessionLimiter slot taken in openSession, and the metrics close would fire without
+      // its open; raised before anything touches the engine, async launch included
+      throw KyuubiSQLException(
+        s"Client session settings ${forbiddenClientKeys.toSeq.sorted.mkString("[", ", ", "]")} " +
+          "are managed by the server while JDBC impersonation is enabled " +
+          s"(${jdbcImpersonationFlags.mkString(", ")})")
+    }
+
     checkSessionAccessPathURIs()
 
     // we should call super.open before running launch engine operation
@@ -172,8 +237,11 @@ class KyuubiSessionImpl(
           FRONTEND_PROTOCOLS.key,
           sessionManager.getConf.get(FRONTEND_PROTOCOLS).mkString(","))
 
-        var openEngineSessionConf =
-          optimizedConf ++ Map(KYUUBI_SESSION_HANDLE_KEY -> handle.identifier.toString)
+        var openEngineSessionConf = KyuubiSessionImpl.assembleEngineSessionOverlay(
+          optimizedConf,
+          handle.identifier.toString,
+          jdbcEngineRequested,
+          jdbcImpersonationConf)
         if (engineCredentials.nonEmpty) {
           sessionConf.set(KYUUBI_ENGINE_CREDENTIALS_KEY, engineCredentials)
           openEngineSessionConf =
@@ -375,16 +443,134 @@ class KyuubiSessionImpl(
 object KyuubiSessionImpl {
 
   /**
-   * Session settings a client must not choose because they decide which identity the engine
-   * uses: with Impala impersonation off, the JDBC engine runs the session in Impala as the
-   * Kyuubi service user.
+   * Settings only the server may choose for ANY engine: they shape the child-process
+   * engine's own identity and frontend authentication (a client choosing them would inject
+   * an identity or open the engine port), or turn impersonation on and off. Dropped from
+   * the client conf with a warning, whatever engine the session resolves to and whatever
+   * the impersonation state is - the flags must not depend on how the engine type happens
+   * to be resolved.
    */
-  val SERVER_ONLY_CONF_KEYS: Set[String] = Set(ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED.key)
+  val SERVER_ONLY_CONF_KEYS: Set[String] = Set(
+    "kyuubi.engine.principal",
+    "kyuubi.engine.keytab",
+    "kyuubi.engine.security.enabled",
+    ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED.key,
+    ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED.key)
+
+  /**
+   * JDBC-engine settings a client must not choose once the session resolves to a JDBC
+   * engine with impersonation on: they select the backend connection, its credentials and
+   * the session SQL - exactly what the impersonation switch is meant to protect. Rejected
+   * with an error rather than dropped: a silently dropped connection URL would open the
+   * session against a different backend than the client meant. Plain JDBC sessions without
+   * impersonation keep the documented client-facing behavior. `kyuubi.engine.jdbc.dialect`
+   * is deliberately absent: it is not a registered setting (the dialect follows
+   * `kyuubi.engine.jdbc.type`).
+   */
+  val IMPERSONATED_JDBC_SESSION_KEYS: Set[String] = Set(
+    "kyuubi.engine.jdbc.driver.class",
+    "kyuubi.engine.jdbc.type",
+    "kyuubi.engine.jdbc.initialize.sql",
+    "kyuubi.engine.jdbc.session.initialize.sql")
+
+  val IMPERSONATED_JDBC_SESSION_PREFIXES: Set[String] = Set(
+    "kyuubi.engine.jdbc.connection.")
+
+  /**
+   * The process-launching counterpart, same policy: a client shaping the engine JVM (an
+   * agent, the classpath, memory, the deploy mode, the engine main resource, the engine
+   * environment) would run code inside the very process that performs the impersonated
+   * switches.
+   */
+  val IMPERSONATED_JDBC_LAUNCH_KEYS: Set[String] = Set(
+    "kyuubi.engine.jdbc.java.options",
+    "kyuubi.engine.jdbc.extra.classpath",
+    "kyuubi.engine.jdbc.memory",
+    "kyuubi.engine.jdbc.deploy.mode",
+    "kyuubi.session.engine.jdbc.main.resource")
+
+  val IMPERSONATED_JDBC_LAUNCH_PREFIXES: Set[String] = Set(
+    "kyuubi.engineenv.")
 
   /** (server-only settings, the rest) of a client session configuration. */
   private[session] def partitionServerOnly(
       conf: Map[String, String]): (Map[String, String], Map[String, String]) =
     conf.partition { case (key, _) =>
-      SERVER_ONLY_CONF_KEYS.exists(_.equalsIgnoreCase(key.trim))
+      val trimmed = key.trim.toLowerCase(java.util.Locale.ROOT)
+      SERVER_ONLY_CONF_KEYS.exists(_.equalsIgnoreCase(trimmed))
     }
+
+  private[session] def matchesImpersonatedJdbcFamily(key: String): Boolean = {
+    val trimmed = key.trim.toLowerCase(java.util.Locale.ROOT)
+    IMPERSONATED_JDBC_SESSION_KEYS.contains(trimmed) ||
+    IMPERSONATED_JDBC_SESSION_PREFIXES.exists(trimmed.startsWith) ||
+    IMPERSONATED_JDBC_LAUNCH_KEYS.contains(trimmed) ||
+    IMPERSONATED_JDBC_LAUNCH_PREFIXES.exists(trimmed.startsWith)
+  }
+
+  /** The client-supplied keys the impersonation guard rejects, normalized for messages. */
+  private[session] def forbiddenJdbcClientKeys(conf: Map[String, String]): Set[String] =
+    conf.keys.filter(matchesImpersonatedJdbcFamily)
+      .map(_.trim.toLowerCase(java.util.Locale.ROOT)).toSet
+
+  private[session] def impersonatedJdbcProtectedKeys(keys: Iterable[String]): Set[String] =
+    keys.filter(matchesImpersonatedJdbcFamily).toSet
+
+  /**
+   * Assembles the engine session overlay. Impersonation flags are server-only: their
+   * server-resolved values are always re-injected into JDBC sessions, so a reused or
+   * prestarted engine cannot run in a different impersonation mode than the session
+   * expects (the engine fails on a mismatch in either direction). The protected JDBC
+   * settings, on the other hand, are forwarded to the session only when the session is
+   * NOT impersonated: under impersonation the engine already holds the operator's values
+   * from its launch configuration, and a second copy via OpenSession would trip the
+   * engine-side guard (they may legitimately arrive here from a profile or the advisor).
+   */
+  private[session] def assembleEngineSessionOverlay(
+      optimizedConf: Map[String, String],
+      sessionHandle: String,
+      jdbcEngineRequested: Boolean,
+      impersonationConf: Map[String, String]): Map[String, String] = {
+    var overlay = optimizedConf ++ Map(KYUUBI_SESSION_HANDLE_KEY -> sessionHandle)
+    if (jdbcEngineRequested) {
+      overlay = overlay ++ impersonationConf
+      if (impersonationConf.values.exists(_ == "true")) {
+        overlay = overlay -- impersonatedJdbcProtectedKeys(overlay.keySet)
+      }
+    }
+    overlay
+  }
+
+  /** Effective engine type: advisor overlay > client > engine profile > server default. */
+  private[session] def resolveJdbcEngine(
+      confOverlay: Map[String, String],
+      clientConf: Map[String, String],
+      profileConf: Option[Map[String, String]],
+      serverDefault: String): Boolean =
+    confOverlay.get(ENGINE_TYPE.key)
+      .orElse(clientConf.get(ENGINE_TYPE.key))
+      .orElse(profileConf.flatMap(_.get(ENGINE_TYPE.key)))
+      .getOrElse(serverDefault)
+      .trim.equalsIgnoreCase("JDBC")
+
+  /**
+   * Effective server-side flag: advisor overlay > engine profile > user/server defaults.
+   * A non-boolean value from the overlay or a profile falls back to the server default
+   * instead of throwing: the constructor must not fail on operator data (a throw here
+   * would leak the SessionLimiter slot taken before createSession).
+   */
+  private[session] def resolveServerFlag(
+      confOverlay: Map[String, String],
+      profileConf: Option[Map[String, String]],
+      entry: ConfigEntry[Boolean],
+      serverDefault: Boolean): Boolean = {
+    val raw = confOverlay.get(entry.key)
+      .orElse(profileConf.flatMap(_.get(entry.key)))
+      .map(_.trim)
+      .filter(_.nonEmpty)
+    raw match {
+      case Some(value) => Try(value.toBoolean).getOrElse(serverDefault)
+      case None => serverDefault
+    }
+  }
 }
