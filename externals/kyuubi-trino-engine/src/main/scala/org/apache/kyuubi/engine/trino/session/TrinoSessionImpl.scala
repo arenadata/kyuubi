@@ -140,7 +140,7 @@ class TrinoSessionImpl(
         Optional.ofNullable(truststorePath.orNull),
         Optional.ofNullable(truststorePassword.orNull),
         Optional.ofNullable(truststoreType.orNull),
-        true)
+        truststorePath.isEmpty)
     }
 
     val kerberosEnabled = sessionConf.get(KyuubiConf.ENGINE_TRINO_CONNECTION_KERBEROS_ENABLED)
