@@ -34,20 +34,77 @@ on its own:
 - no engines of its own: engines are run by operators behind Services, and the server only
   connects to them. A session whose engine is not running fails; nothing is started in its place.
 
-### One release per user or team
+### ZooKeeper discovery
+
+Omitting `discovery.mode` selects Kubernetes Service discovery. To use the native
+ZooKeeper client, save these values in `zookeeper.yaml`:
+
+```yaml
+discovery:
+  mode: zookeeper
+  zookeeper:
+    addresses: zk-0.example.net:2181,zk-1.example.net:2181
+```
+
+```sh
+helm upgrade --install kyuubi charts/kyuubi -n analytics -f zookeeper.yaml
+```
+
+This mode skips the Kubernetes discovery plugin, profile advisor and Service
+watch permissions. Configure engine sharing and authentication through
+`kyuubiConf.defaults`. Mount existing Secrets with `volumes` and `volumeMounts`.
+Migrate any previous top-level Kerberos, LDAP and TLS settings before upgrading.
+The discovery switch does not enable authentication or TLS.
+
+### Spark Connect
+
+Add this to `zookeeper.yaml` to expose gRPC on `<release>-spark-connect`:
+
+```yaml
+server:
+  sparkConnect:
+    enabled: true
+    port: 15002
+```
+
+All TCP probes use the Spark Connect port when enabled. The chart requires
+one replica, selects Recreate and initializes SQLite in an emptyDir.
+Replacing the Pod discards the database. The image must include Spark Connect
+and SQLite JDBC. Configure the Spark master, image and namespace in `kyuubiConf.defaults`.
+
+### Spark permissions in ZooKeeper mode
+
+With `rbac.create: true`, the chart creates two Roles and RoleBindings in the
+release namespace. Both accounts manage Pods, Services and ConfigMaps.
+Only the server can create Secrets. The driver receives no direct Secret API
+permissions. The chart sets `spark.kubernetes.authenticate.driver.serviceAccountName`
+to `<release>-driver`. Remove that property from `kyuubiConf.defaults` before upgrading.
+The chart sets `kyuubi.kubernetes.namespace` to the release namespace even when RBAC creation is disabled.
+Remove `kyuubi.kubernetes.namespace` from `kyuubiConf.defaults` before upgrading.
+Keep `spark.kubernetes.namespace` equal to the release namespace.
+`rbac.extraRules` applies only to the server.
+
+With `serviceAccount.create: false`, supply `serviceAccount.name` and provision
+both that account and `<release>-driver` in advance. With `rbac.create: false`,
+manage driver identity, Spark settings and permissions externally.
+
+### Kubernetes discovery with one release per user or team
 
 A pod that goes away ends every session it holds, whatever the replica count, and one team's load
 needs no sharing out. So each user or team gets its own release with one replica:
 
 ```shell
 helm install kyuubi-analytics charts/kyuubi -n analytics \
-  --set discovery.labelSelector=app.apache.org/team=analytics
+  --set discovery.kubernetes.labelSelector=app.apache.org/team=analytics
 ```
 
-Each release sees only its own team's Services - by namespace (`discovery.namespaces`) or by
-label (`discovery.labelSelector`; a Service must still carry `app.apache.org/discovery` for its
-type) - and the `kyuubi.apache.org/users` annotation narrows a profile further
-to some of the team. Clients connect to the release's Service:
+Each release sees only its own team's Services - by namespace
+(`discovery.kubernetes.namespaces`) or by label (`discovery.kubernetes.labelSelector`; a Service
+must still carry `app.apache.org/discovery` for its type) - and the
+`kyuubi.apache.org/users` annotation narrows a profile further to some of the team.
+Values using the old `discovery.namespaces`, `discovery.labelSelector` or
+`discovery.annotationPrefix` paths must move them under `discovery.kubernetes`.
+Clients connect to the release's Service:
 
 ```
 jdbc:hive2://kyuubi-analytics-thrift-binary.analytics.svc:10009/
@@ -70,9 +127,9 @@ Kubernetes starts another one.
 
 ## Engines
 
-The servers watch the Services labelled `discovery.labelSelector` (`app.apache.org/discovery`,
-whose value is the engine type) in
-`discovery.namespaces` (the release's own unless listed). A Service is an engine profile, declared
+The servers watch the Services labelled `discovery.kubernetes.labelSelector`
+(`app.apache.org/discovery`, whose value is the engine type) in
+`discovery.kubernetes.namespaces` (the release's own unless listed). A Service is an engine profile, declared
 by its annotations, and a port named `kyuubi` - or the one its `kyuubi.apache.org/port-name`
 annotation names - is where the profile's engine runs:
 
@@ -124,7 +181,7 @@ kyuubiConf:
 Setting `kyuubi.frontend.protocols`, `kyuubi.ha.addresses`, `kyuubi.ha.client.class`,
 `kyuubi.session.conf.advisor` or `kyuubi.plugin.kubernetes.namespaces` there, a
 `kyuubi-defaults.conf` in `kyuubiConf.files`, or enabling a frontend other than `thriftBinary`,
-`thriftHttp` and `mysql` fails the rendering: each would bring state back.
+`thriftHttp`, `mysql` and `sparkConnect` fails rendering. Spark Connect requires ZooKeeper discovery.
 
 Probes are TCP checks on the first enabled frontend's port. `replicaCount` and
 `podDisruptionBudget` are there for whoever runs more than one replica; then Thrift HTTP, whose
