@@ -23,16 +23,16 @@
 
 ## Introduction
 
-This chart runs a stateless Kyuubi server in a [Kubernetes](http://kubernetes.io) Deployment
-with the [Helm](https://helm.sh) package manager, one release per user or team. The server stands
-on its own:
+This [Helm](https://helm.sh) chart deploys Apache Kyuubi on [Kubernetes](https://kubernetes.io).
+Use `discovery.mode` to choose how Kyuubi finds engines.
 
-- no ZooKeeper: `kyuubi.ha.client.class` is the `KubernetesDiscoveryClient` of
-  `extensions/server/kyuubi-kubernetes-plugin`, which keeps what Kyuubi would put in ZooKeeper in
-  the server's memory;
-- no metadata store: REST and Spark Connect, the frontends that need one, are refused;
-- no engines of its own: engines are run by operators behind Services, and the server only
-  connects to them. A session whose engine is not running fails; nothing is started in its place.
+- `kubernetes` (default) discovers running engines through Kubernetes Services.
+  If the requested engine is unavailable, the session fails.
+- `zookeeper` uses an external ZooKeeper ensemble. Kyuubi can start a Spark engine
+  on demand when a user opens a session.
+
+Spark Connect requires ZooKeeper discovery and a single Kyuubi replica.
+It stores client tokens in a local SQLite database. The chart does not support REST.
 
 ### ZooKeeper discovery
 
