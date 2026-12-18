@@ -102,8 +102,10 @@ Each release sees only its own team's Services - by namespace
 (`discovery.kubernetes.namespaces`) or by label (`discovery.kubernetes.labelSelector`; a Service
 must still carry `app.apache.org/discovery` for its type) - and the
 `kyuubi.apache.org/users` annotation narrows a profile further to some of the team.
-Values using the old `discovery.namespaces`, `discovery.labelSelector` or
-`discovery.annotationPrefix` paths must move them under `discovery.kubernetes`.
+Before upgrading, move `discovery.namespaces`, `discovery.labelSelector` and
+`discovery.annotationPrefix` under `discovery.kubernetes`. The chart rejects
+the old paths even when Spark Connect is disabled.
+
 Clients connect to the release's Service:
 
 ```
@@ -188,6 +190,9 @@ Probes are TCP checks on the first enabled frontend's port. `replicaCount` and
 session spans many requests, relies on the `sessionAffinity: ClientIP` its Service sets.
 
 ## Template rendering
+
+Run `dev/test-kyuubi-discovery.sh` from the repository root to check discovery
+settings and RBAC during upgrades. This test runs locally with Helm.
 
 When you want to test the template rendering, but not actually install anything. [Debugging templates](https://helm.sh/docs/chart_template_guide/debugging/) provide a quick way of viewing the generated content without YAML parse errors blocking.
 

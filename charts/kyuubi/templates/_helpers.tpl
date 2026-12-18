@@ -89,6 +89,11 @@ appended after it and may override anything else. The plugin reads its settings 
 not from the command line, so they cannot go into args.
 */}}
 {{- define "kyuubi.defaults" -}}
+{{- range $key := list "namespaces" "labelSelector" "annotationPrefix" }}
+  {{- if hasKey $.Values.discovery $key }}
+    {{- fail (printf "Move discovery.%s to discovery.kubernetes.%s" $key $key) }}
+  {{- end }}
+{{- end }}
 {{- $mode := .Values.discovery.mode }}
 {{- if not (has $mode (list "kubernetes" "zookeeper")) }}
   {{- fail "discovery.mode must be kubernetes or zookeeper" }}
