@@ -3860,8 +3860,9 @@ object KyuubiConf {
         "to StarRocks with its own credentials, so StarRocks must allow that user to " +
         "delegate, e.g. `GRANT IMPERSONATE ON USER 'alice'@'%' TO USER 'kyuubi'@'%'`. Only " +
         "the short session user name is accepted; the switch runs before any session " +
-        "statement and a connection that did not complete it is closed. The server drops " +
-        "client session values of this setting.")
+        "statement and a connection that did not complete it is closed. Only the server " +
+        "configuration (defaults, engine profiles) sets it: client-provided values are " +
+        "ignored regardless of how the JDBC engine type is resolved.")
       .version("1.11.1")
       .booleanConf
       .createWithDefault(false)
