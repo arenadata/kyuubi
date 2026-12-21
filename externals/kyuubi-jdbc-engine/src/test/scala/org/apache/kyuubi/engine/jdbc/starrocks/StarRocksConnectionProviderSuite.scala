@@ -16,10 +16,15 @@
  */
 package org.apache.kyuubi.engine.jdbc.starrocks
 
+import java.sql.{Connection, SQLException, Statement}
+
+import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.{mock, never, verify, when}
+
 import org.apache.kyuubi.KyuubiFunSuite
 import org.apache.kyuubi.KyuubiSQLException
 import org.apache.kyuubi.config.KyuubiConf
-import org.apache.kyuubi.config.KyuubiConf.{ENGINE_JDBC_CONNECTION_PROVIDER, ENGINE_JDBC_CONNECTION_URL, ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED}
+import org.apache.kyuubi.config.KyuubiConf.{ENGINE_JDBC_CONNECTION_PROPAGATECREDENTIAL, ENGINE_JDBC_CONNECTION_PROVIDER, ENGINE_JDBC_CONNECTION_URL, ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED}
 import org.apache.kyuubi.engine.jdbc.connection.ConnectionProvider
 import org.apache.kyuubi.engine.jdbc.mysql.MySQLConnectionProvider
 
@@ -57,45 +62,74 @@ class StarRocksConnectionProviderSuite extends KyuubiFunSuite {
     assert(executeAsStatement("alice") === "EXECUTE AS 'alice'@'%' WITH NO REVERT")
   }
 
-  test("connection override session conf keys are protected") {
-    Seq(
-      "kyuubi.engine.jdbc.connection.user",
-      "kyuubi.engine.jdbc.connection.PASSWORD",
-      "kyuubi.engine.jdbc.connection.url",
-      "kyuubi.engine.jdbc.connection.provider",
-      "kyuubi.engine.jdbc.connection.propagateCredential",
-      "kyuubi.engine.jdbc.driver.class",
-      "kyuubi.engine.jdbc.dialect",
-      "kyuubi.engine.jdbc.type",
-      "kyuubi.engine.jdbc.initialize.sql",
-      "kyuubi.engine.jdbc.session.initialize.sql",
-      "kyuubi.engine.jdbc.starrocks.impersonation.enabled",
-      "kyuubi.engine.jdbc.impala.impersonation.enabled").foreach { key =>
-      assert(isProtectedSessionConfKey(key), key)
-    }
-    Seq(
-      "kyuubi.engine.jdbc.fetch.size",
-      "kyuubi.engine.jdbc.metadata.operation.timeout",
-      "kyuubi.session.use.database").foreach { key =>
-      assert(!isProtectedSessionConfKey(key), key)
-    }
-  }
-
-  test("client session conf may not override connection settings") {
-    val e = intercept[KyuubiSQLException](checkNoForbiddenSessionConf(
-      Map("kyuubi.engine.jdbc.connection.user" -> "root", "use:database" -> "db"),
-      propagateCredential = false))
-    assert(e.getMessage.contains("kyuubi.engine.jdbc.connection.user"))
-  }
-
   test("propagateCredential cannot be combined with impersonation") {
-    val e = intercept[KyuubiSQLException](
-      checkNoForbiddenSessionConf(Map.empty, propagateCredential = true))
+    val e = intercept[KyuubiSQLException](checkNoPropagateCredential(
+      KyuubiConf(false).set(ENGINE_JDBC_CONNECTION_PROPAGATECREDENTIAL, true)))
     assert(e.getMessage.contains("propagateCredential"))
+    // without the flag the check passes
+    checkNoPropagateCredential(KyuubiConf(false))
   }
 
-  test("a session conf without connection overrides passes") {
-    checkNoForbiddenSessionConf(Map("use:database" -> "db"), propagateCredential = false)
+  test("propagateCredential fails the bootstrap and the session paths fail-closed") {
+    val provider = new StarRocksConnectionProvider
+    val conf = KyuubiConf(false)
+      .set(ENGINE_JDBC_CONNECTION_URL, "jdbc:mariadb://fe:9030/db")
+      .set(ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED, true)
+      .set(ENGINE_JDBC_CONNECTION_PROPAGATECREDENTIAL, true)
+    // the bootstrap check makes a misconfigured engine fail at startup, not on the first
+    // client session
+    val bootstrap = intercept[KyuubiSQLException](provider.getBootstrapConnection(conf))
+    assert(bootstrap.getMessage.contains("propagateCredential"))
+    // the session path refuses before any JDBC connect attempt
+    val session = intercept[KyuubiSQLException](provider.getConnection(conf))
+    assert(session.getMessage.contains("propagateCredential"))
+  }
+
+  test("a failed switch closes the connection; a successful one does not") {
+    val deniedConnection = mock(classOf[Connection])
+    val deniedStatement = mock(classOf[Statement])
+    when(deniedConnection.createStatement()).thenReturn(deniedStatement)
+    when(deniedStatement.execute(any(classOf[String])))
+      .thenThrow(new SQLException("access denied"))
+    val e = intercept[KyuubiSQLException](executeAs(deniedConnection, "alice"))
+    // a connection that did not complete the switch must never be handed out
+    assert(e.getMessage.contains("Failed to switch"))
+    verify(deniedConnection).close()
+
+    val okConnection = mock(classOf[Connection])
+    val okStatement = mock(classOf[Statement])
+    when(okConnection.createStatement()).thenReturn(okStatement)
+    executeAs(okConnection, "alice")
+    verify(okConnection, never()).close()
+
+    // createStatement itself failing must not leak the connection either
+    val noStatementConnection = mock(classOf[Connection])
+    when(noStatementConnection.createStatement())
+      .thenThrow(new SQLException("statement rejected"))
+    val noStatement = intercept[KyuubiSQLException](executeAs(noStatementConnection, "alice"))
+    assert(noStatement.getMessage.contains("Failed to switch"))
+    verify(noStatementConnection).close()
+  }
+
+  test("an Error on the switch propagates as-is after the close") {
+    val brokenConnection = mock(classOf[Connection])
+    val brokenStatement = mock(classOf[Statement])
+    when(brokenConnection.createStatement()).thenReturn(brokenStatement)
+    when(brokenStatement.execute(any(classOf[String])))
+      .thenThrow(new LinkageError("no driver class"))
+    val error = intercept[LinkageError](executeAs(brokenConnection, "alice"))
+    assert(error.getMessage === "no driver class")
+    verify(brokenConnection).close()
+    // close failures must not shadow the switch failure
+    val leakingConnection = mock(classOf[Connection])
+    val leakingStatement = mock(classOf[Statement])
+    when(leakingConnection.createStatement()).thenReturn(leakingStatement)
+    when(leakingStatement.execute(any(classOf[String])))
+      .thenThrow(new SQLException("access denied"))
+    when(leakingConnection.close()).thenThrow(new SQLException("already closed"))
+    val e = intercept[KyuubiSQLException](executeAs(leakingConnection, "alice"))
+    assert(e.getMessage.contains("Failed to switch"))
+    assert(e.getCause.isInstanceOf[SQLException])
   }
 
   test("implicit provider pick is refused when impersonation is on and several match") {
@@ -177,6 +211,32 @@ class StarRocksConnectionProviderSuite extends KyuubiFunSuite {
       "jdbc:mysql://fe:9030/db",
       Seq.empty,
       Some("mysql"))
+  }
+
+  test("a MariaDB driver on a mysql URL requires the explicit StarRocks dialect") {
+    // URL-based dialect resolution yields "mysql", whose negative streaming fetch size the
+    // MariaDB driver rejects; the engine would start and only fail at the first statement
+    val mariadb = Some("org.mariadb.jdbc.Driver")
+    val e = intercept[KyuubiSQLException](
+      StarRocksConnectionProvider.validateConnectionOptions(
+        "jdbc:mysql://fe:9030/db",
+        Seq.empty,
+        None,
+        mariadb))
+    assert(e.getMessage.contains("jdbc:mariadb://"))
+    // with the dialect pinned the combination works: the StarRocks dialect picks the
+    // fetch-size behavior by the driver name
+    StarRocksConnectionProvider.validateConnectionOptions(
+      "jdbc:mysql://fe:9030/db",
+      Seq.empty,
+      Some("starrocks"),
+      mariadb)
+    // the MySQL driver keeps the plain mysql URL
+    StarRocksConnectionProvider.validateConnectionOptions(
+      "jdbc:mysql://fe:9030/db",
+      Seq.empty,
+      None,
+      Some("com.mysql.cj.jdbc.Driver"))
   }
 
   test("connection options on the allow-list pass validation") {

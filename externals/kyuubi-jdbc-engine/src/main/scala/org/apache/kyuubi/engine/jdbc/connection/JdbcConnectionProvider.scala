@@ -88,35 +88,58 @@ abstract class JdbcConnectionProvider extends SupportServiceLoader with Logging 
 object JdbcConnectionProvider {
 
   /**
-   * The URL is logged before and after connecting, and some allowed TLS options carry
-   * credentials (truststore passwords); values of any *password parameter are masked so
-   * they never reach the logs. The parameter name is decoded before the check, matching
-   * the validator: a valid %-encoded parameter name must not escape the mask.
+   * The URL is logged before and after connecting, and credentials reach it in two shapes:
+   * allowed TLS options carry truststore passwords, and some drivers accept
+   * `user:password@host` in the authority. Authority credentials are masked there and
+   * values of any *password query parameter are masked in the query, so neither reaches
+   * the logs. The parameter name is decoded before the check, matching the validator: a
+   * valid %-encoded parameter name must not escape the mask.
    */
   private[connection] def redactedUrl(url: String): String = {
-    val query = url.indexOf('?')
+    // credentials can also sit in the URL authority (user:pass@host); masked only there -
+    // a `user@realm` shape inside the query (e.g. servicePrincipalName) is not a secret
+    val authorityMasked = {
+      val schemeEnd = url.indexOf("://")
+      if (schemeEnd < 0) {
+        url
+      } else {
+        val authorityStart = schemeEnd + 3
+        val candidates = Seq(url.indexOf('/', authorityStart), url.indexOf('?', authorityStart))
+          .filter(_ >= 0)
+        val authorityEnd = if (candidates.isEmpty) url.length else candidates.min
+        val authority = url.substring(authorityStart, authorityEnd)
+        val at = authority.lastIndexOf('@')
+        if (at >= 0) {
+          url.substring(0, authorityStart) + "***" + url.substring(authorityStart + at)
+        } else {
+          url
+        }
+      }
+    }
+    val query = authorityMasked.indexOf('?')
     if (query < 0) {
-      url
+      authorityMasked
     } else {
-      url.substring(0, query + 1) + url.substring(query + 1).split("&").map { pair =>
-        val eq = pair.indexOf('=')
-        if (eq > 0) {
-          val rawName = pair.substring(0, eq)
-          val name =
-            try {
-              java.net.URLDecoder.decode(rawName, java.nio.charset.StandardCharsets.UTF_8)
-            } catch {
-              case _: IllegalArgumentException => rawName
+      authorityMasked.substring(0, query + 1) +
+        authorityMasked.substring(query + 1).split("&").map { pair =>
+          val eq = pair.indexOf('=')
+          if (eq > 0) {
+            val rawName = pair.substring(0, eq)
+            val name =
+              try {
+                java.net.URLDecoder.decode(rawName, java.nio.charset.StandardCharsets.UTF_8)
+              } catch {
+                case _: IllegalArgumentException => rawName
+              }
+            if (name.toLowerCase(java.util.Locale.ROOT).contains("password")) {
+              s"$rawName=***"
+            } else {
+              pair
             }
-          if (name.toLowerCase(java.util.Locale.ROOT).contains("password")) {
-            s"$rawName=***"
           } else {
             pair
           }
-        } else {
-          pair
-        }
-      }.mkString("&")
+        }.mkString("&")
     }
   }
 }
