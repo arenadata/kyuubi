@@ -19,12 +19,15 @@ package org.apache.kyuubi.session
 
 import scala.util.Try
 
-import org.apache.kyuubi.config.ConfigEntry
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
 import org.apache.kyuubi.config.KyuubiReservedKeys._
 
 private[session] object SessionConfPolicy {
+
+  private val IMPERSONATION_FLAGS = Seq(
+    ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED,
+    ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED)
 
   /**
    * The impersonation flags, operator-only: a client must neither turn the switch on nor
@@ -35,9 +38,7 @@ private[session] object SessionConfPolicy {
    * behavior of the base, and inside it they are rejected, see
    * `IMPERSONATED_JDBC_LAUNCH_KEYS`.
    */
-  private val SERVER_ONLY_CONF_KEYS: Set[String] = Set(
-    ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED.key,
-    ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED.key)
+  private val SERVER_ONLY_CONF_KEYS: Set[String] = IMPERSONATION_FLAGS.map(_.key).toSet
 
   /**
    * JDBC-engine settings a client must not choose once the session resolves to a JDBC
@@ -80,21 +81,23 @@ private[session] object SessionConfPolicy {
   /** (server-only settings, the rest) of a client session configuration. */
   def partitionServerOnly(
       conf: Map[String, String]): (Map[String, String], Map[String, String]) =
-    conf.partition { case (key, _) =>
-      val trimmed = key.trim.toLowerCase(java.util.Locale.ROOT)
-      SERVER_ONLY_CONF_KEYS.exists(_.equalsIgnoreCase(trimmed))
-    }
+    conf.partition { case (key, _) => isImpersonationFlag(key) }
 
   /**
    * What the policy resolved for one session: whether it asks for a JDBC engine, the
-   * server-side impersonation flags that are on, and the client-supplied protected settings
-   * the session must be refused for. Data only - the refusal itself is raised by the
-   * session in `open()`.
+   * client-supplied protected settings it must be refused for, and the impersonation
+   * flags as the policy validated them (`resolvedFlagValues`, canonical booleans) or
+   * failed to (`invalidFlagValues`, key to the operator's raw value). Both maps are
+   * empty for any other engine. Data only - the refusals are raised in `open()`.
    */
   final case class SessionConfDecision(
       jdbcEngineRequested: Boolean,
-      impersonationConf: Map[String, String],
-      forbiddenKeys: Set[String]) {
+      forbiddenKeys: Set[String],
+      resolvedFlagValues: Map[String, String],
+      invalidFlagValues: Map[String, String]) {
+
+    /** The flags that are on, as `key -> "true"`. */
+    val impersonationConf: Map[String, String] = resolvedFlagValues.filter(_._2 == "true")
 
     def impersonating: Boolean = jdbcEngineRequested && impersonationConf.nonEmpty
 
@@ -120,21 +123,36 @@ private[session] object SessionConfPolicy {
     val jdbcEngineRequested =
       resolveJdbcEngine(confOverlay, clientConf, profileConf, sessionConf.get(ENGINE_TYPE))
 
-    val impersonationConf =
+    // for any other engine the flags are not read at all
+    val (resolvedFlagValues, invalidFlagValues) =
       if (jdbcEngineRequested) {
-        activeImpersonationFlags(confOverlay, profileConf, sessionConf)
+        resolveImpersonationFlags(confOverlay, profileConf, sessionConf)
       } else {
-        Map.empty[String, String]
+        (Map.empty[String, String], Map.empty[String, String])
       }
+    val resolved =
+      SessionConfDecision(jdbcEngineRequested, Set.empty, resolvedFlagValues, invalidFlagValues)
+    resolved.copy(forbiddenKeys =
+      if (resolved.impersonating) forbiddenJdbcClientKeys(normalizedConf) else Set.empty)
+  }
 
-    val forbiddenKeys =
-      if (impersonationConf.nonEmpty) {
-        forbiddenJdbcClientKeys(normalizedConf)
-      } else {
-        Set.empty[String]
-      }
-
-    SessionConfDecision(jdbcEngineRequested, impersonationConf, forbiddenKeys)
+  /**
+   * Applies the optimized conf to the session conf, the base of the engine launch
+   * configuration: the forbidden client settings are left out, and the impersonation
+   * flags carry the policy's canonical booleans instead of the operator's raw strings.
+   */
+  def applyLaunchConf(
+      sessionConf: KyuubiConf,
+      optimizedConf: Map[String, String],
+      decision: SessionConfDecision): Unit = {
+    optimizedConf.foreach {
+      case (USE_CATALOG, _) =>
+      case (USE_DATABASE, _) =>
+      case (key, _)
+          if decision.forbiddenKeys.contains(key.trim.toLowerCase(java.util.Locale.ROOT)) =>
+      case (key, value) => sessionConf.set(key, value)
+    }
+    decision.resolvedFlagValues.foreach { case (key, value) => sessionConf.set(key, value) }
   }
 
   private def matchesImpersonatedJdbcFamily(key: String): Boolean = {
@@ -154,29 +172,32 @@ private[session] object SessionConfPolicy {
     keys.filter(matchesImpersonatedJdbcFamily).toSet
 
   /**
-   * Assembles the engine session overlay. An impersonating decision carries the
-   * server-resolved flags that are ON (`activeImpersonationFlags`): each is re-injected
-   * into the JDBC session, so a session that expects impersonation is refused by a reused
-   * or prestarted engine that runs without it. With none on, the base overlay is preserved
-   * and the policy injects no additional impersonation flag, so an engine that runs with a
-   * flag on keeps its own, stricter, mode. The protected JDBC settings are forwarded to the
-   * session only
-   * when it is NOT impersonated: under impersonation the engine already holds the
-   * operator's values from its launch configuration, and a second copy via OpenSession
-   * would trip the engine-side guard (they may legitimately arrive here from a profile or
-   * the advisor).
+   * Assembles the engine session overlay. For a JDBC session the impersonation flags of
+   * the base overlay (the raw strings of the profile and the advisor) are replaced by
+   * what the policy resolved: a flag that is on is re-injected, so a session that expects
+   * impersonation is refused by a reused or prestarted engine that runs without it; a
+   * flag that is off, explicit or by default, is absent and the session inherits the
+   * mode of a reused engine. The protected JDBC settings are forwarded only when it is
+   * NOT impersonated: under impersonation the engine already holds the operator's
+   * values, and a second copy via OpenSession would trip the engine-side guard.
    */
   def assembleEngineSessionOverlay(
       optimizedConf: Map[String, String],
       sessionHandle: String,
       decision: SessionConfDecision): Map[String, String] = {
     var overlay = optimizedConf ++ Map(KYUUBI_SESSION_HANDLE_KEY -> sessionHandle)
-    if (decision.impersonating) {
-      overlay = (overlay ++ decision.impersonationConf) --
-        impersonatedJdbcProtectedKeys(overlay.keySet)
+    if (decision.jdbcEngineRequested) {
+      overlay --= overlay.keys.filter(isImpersonationFlag)
+      if (decision.impersonating) {
+        overlay = (overlay ++ decision.impersonationConf) --
+          impersonatedJdbcProtectedKeys(overlay.keySet)
+      }
     }
     overlay
   }
+
+  private def isImpersonationFlag(key: String): Boolean =
+    SERVER_ONLY_CONF_KEYS.contains(key.trim.toLowerCase(java.util.Locale.ROOT))
 
   /** Effective engine type: advisor overlay > client > engine profile > server default. */
   private def resolveJdbcEngine(
@@ -191,38 +212,30 @@ private[session] object SessionConfPolicy {
       .trim.equalsIgnoreCase("JDBC")
 
   /**
-   * Effective server-side flag: advisor overlay > engine profile > user/server defaults.
-   * A non-boolean value from the overlay or a profile falls back to the server default
-   * instead of throwing: the constructor must not fail on operator data (a throw here
-   * would leak the SessionLimiter slot taken before createSession).
+   * The impersonation flags as a JDBC session resolves them: (the canonical
+   * `key -> "true"/"false"` of every flag that has a boolean value, the operator's raw
+   * value of every flag that has not). Advisor overlay > engine profile > user/server
+   * default; an absent or empty value of a source hands over to the next one. A value
+   * that is not a boolean is reported instead of thrown - a throw in the constructor
+   * would leak the SessionLimiter slot, which is also why the default is read as a raw
+   * string: the typed getter parses it.
    */
-  private def resolveServerFlag(
+  private def resolveImpersonationFlags(
       confOverlay: Map[String, String],
       profileConf: Option[Map[String, String]],
-      entry: ConfigEntry[Boolean],
-      serverDefault: Boolean): Boolean = {
-    val raw = confOverlay.get(entry.key)
-      .orElse(profileConf.flatMap(_.get(entry.key)))
-      .map(_.trim)
-      .filter(_.nonEmpty)
-    raw match {
-      case Some(value) => Try(value.toBoolean).getOrElse(serverDefault)
-      case None => serverDefault
-    }
+      sessionConf: KyuubiConf): (Map[String, String], Map[String, String]) = {
+    val (valid, invalid) = IMPERSONATION_FLAGS.flatMap { entry =>
+      val raw = Seq(
+        confOverlay.get(entry.key),
+        profileConf.flatMap(_.get(entry.key)),
+        sessionConf.getOption(entry.key))
+        .flatMap(_.map(_.trim).filter(_.nonEmpty))
+        .headOption
+        .orElse(entry.defaultVal.map(_.toString))
+      raw.map(entry -> _)
+    }.partition { case (_, value) => Try(value.toBoolean).isSuccess }
+    (
+      valid.map { case (entry, value) => entry.key -> value.toBoolean.toString }.toMap,
+      invalid.map { case (entry, value) => entry.key -> value }.toMap)
   }
-
-  /** The server-resolved flags that are on, as `key -> "true"`. */
-  private def activeImpersonationFlags(
-      confOverlay: Map[String, String],
-      profileConf: Option[Map[String, String]],
-      sessionConf: KyuubiConf): Map[String, String] =
-    Seq(ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED, ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED)
-      .flatMap { entry =>
-        val serverDefault = sessionConf.get(entry)
-        if (resolveServerFlag(confOverlay, profileConf, entry, serverDefault)) {
-          Some(entry.key -> "true")
-        } else {
-          None
-        }
-      }.toMap
 }

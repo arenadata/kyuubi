@@ -100,10 +100,15 @@ class SessionConfPolicySuite extends KyuubiFunSuite {
     // a server default that fails to parse must not surface on a session that never
     // reads the flag
     val conf = KyuubiConf(false).set(srFlag, "not-a-boolean")
-    val result = decision(normalizedConf = Map(ENGINE_TYPE.key -> "SPARK_SQL"), sessionConf = conf)
+    val result = decision(
+      normalizedConf = Map(ENGINE_TYPE.key -> "SPARK_SQL"),
+      profileConf = Some(Map(impalaFlag -> "true")),
+      sessionConf = conf)
     assert(!result.jdbcEngineRequested)
     assert(result.impersonationConf === Map.empty)
     assert(result.forbiddenKeys === Set.empty)
+    assert(result.resolvedFlagValues === Map.empty)
+    assert(result.invalidFlagValues === Map.empty)
   }
 
   test("the decision keeps its flags, sorted flag names and violations after config changes") {
@@ -345,6 +350,11 @@ class SessionConfPolicySuite extends KyuubiFunSuite {
       profileConf = profile,
       sessionConf = srOn).impersonationConf === Map.empty)
     assert(jdbcDecision(sessionConf = srOn).impersonationConf === Map(srFlag -> "true"))
+    // an empty default names no value either: the flag's built-in default decides, where
+    // the typed getter used to throw out of the session constructor
+    val emptyDefault = jdbcDecision(sessionConf = KyuubiConf(false).set(impalaFlag, " "))
+    assert(emptyDefault.resolvedFlagValues === Map(srFlag -> "false", impalaFlag -> "false"))
+    assert(emptyDefault.invalidFlagValues === Map.empty)
   }
 
   test("only the active server impersonation flags are carried into the engine session") {
@@ -358,7 +368,104 @@ class SessionConfPolicySuite extends KyuubiFunSuite {
       .impersonationConf === Map(srFlag -> "true"))
     assert(jdbcDecision(profileConf = Some(Map(impalaFlag -> "true"))).impersonationConf ===
       Map(impalaFlag -> "true"))
-    // an operator typo is not an active flag
-    assert(jdbcDecision(confOverlay = Map(srFlag -> "tru")).impersonationConf === Map.empty)
+  }
+
+  test("an explicit inactive flag reaches the engine like an omitted one") {
+    // the launch conf and the OpenSession overlay are built from the same optimized
+    // conf. Left in the overlay, a profile's or an advisor's `false` rejected the session
+    // on a reused engine running with the flag on, while the same session resolving to
+    // the default inherited that engine's mode
+    val client = Map("kyuubi.engine.jdbc.fetch.size" -> "100")
+    def session(
+        serverDefault: Boolean,
+        profileFlags: Map[String, String] = Map.empty,
+        advisor: Map[String, String] =
+          Map.empty): (SessionConfDecision, KyuubiConf, Map[String, String]) = {
+      val profile = Some(Map(ENGINE_TYPE.key -> "JDBC") ++ profileFlags)
+      val conf = KyuubiConf(false).set(ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED, serverDefault)
+      val result = decision(
+        normalizedConf = client,
+        confOverlay = advisor,
+        profileConf = profile,
+        sessionConf = conf)
+      val optimized = profile.get ++ client ++ advisor
+      SessionConfPolicy.applyLaunchConf(conf, optimized, result)
+      (result, conf, assembleEngineSessionOverlay(optimized, "handle1", result))
+    }
+    val (omitted, omittedLaunch, omittedOverlay) = session(serverDefault = false)
+    Seq(
+      "profile" -> (Map(srFlag -> "false"), Map.empty[String, String]),
+      "advisor" -> (Map.empty[String, String], Map(srFlag -> "false"))).foreach {
+      case (source, (profileFlags, advisor)) =>
+        val (explicit, launch, overlay) = session(false, profileFlags, advisor)
+        assert(explicit.impersonating === omitted.impersonating, source)
+        assert(overlay === omittedOverlay, source)
+        assert(
+          launch.get(ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED) ===
+            omittedLaunch.get(ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED),
+          source)
+    }
+    // the launch conf carries the canonical boolean, not the operator's raw string
+    val (_, rawLaunch, rawOverlay) = session(false, profileFlags = Map(srFlag -> " TRUE "))
+    // the raw string: the typed getter would trim it and hide the difference
+    assert(rawLaunch.getOption(srFlag) === Some("true"))
+    assert(rawOverlay(srFlag) === "true")
+    // off by the advisor over an enabled default: not a mode statement either
+    val (off, offLaunch, offOverlay) =
+      session(serverDefault = true, advisor = Map(srFlag -> "false"))
+    assert(off.resolvedFlagValues(srFlag) === "false")
+    assert(offLaunch.getOption(srFlag) === Some("false"))
+    assert(!offOverlay.contains(srFlag))
+    // stripped like the server-only keys, case and surrounding spaces do not matter; the
+    // resolution itself looks the exact key up, so such a key is no mode statement either
+    val (_, _, cased) = session(false, profileFlags = Map(s" ${srFlag.toUpperCase} " -> "true"))
+    assert(!cased.keys.exists(_.trim.equalsIgnoreCase(srFlag)))
+    // the other flag is canonicalized the same way
+    val impalaLaunch = KyuubiConf(false)
+    SessionConfPolicy.applyLaunchConf(
+      impalaLaunch,
+      Map(impalaFlag -> " TRUE "),
+      jdbcDecision(profileConf = Some(Map(impalaFlag -> " TRUE "))))
+    assert(impalaLaunch.getOption(impalaFlag) === Some("true"))
+  }
+
+  test("the decision carries the validated flag values for the engine launch configuration") {
+    // the launch conf is assembled from the same optimized conf as the OpenSession overlay:
+    // it must carry the value the policy resolved, not the raw operator string
+    assert(jdbcDecision().resolvedFlagValues === Map(srFlag -> "false", impalaFlag -> "false"))
+    assert(jdbcDecision(profileConf = Some(Map(srFlag -> " TRUE ")))
+      .resolvedFlagValues === Map(srFlag -> "true", impalaFlag -> "false"))
+    assert(jdbcDecision(
+      confOverlay = Map(srFlag -> "false"),
+      profileConf = Some(Map(srFlag -> "t")))
+      .resolvedFlagValues === Map(srFlag -> "false", impalaFlag -> "false"))
+    assert(jdbcDecision(
+      sessionConf = KyuubiConf(false).set(ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED, true))
+      .resolvedFlagValues === Map(srFlag -> "false", impalaFlag -> "true"))
+  }
+
+  test("a flag value that is not a boolean is reported, not resolved and not thrown") {
+    // advisor, profile, and a server or user default: the latter used to throw out of the
+    // session constructor, past the release of the session limiter slot
+    val serverDefault = KyuubiConf(false).set(srFlag, "tru")
+    val fromDefault = jdbcDecision(sessionConf = serverDefault)
+    val fromProfile = jdbcDecision(profileConf = Some(Map(srFlag -> "yes")))
+    val fromAdvisor = jdbcDecision(confOverlay = Map(srFlag -> "1"))
+    Seq(
+      fromDefault -> Map(srFlag -> "tru"),
+      fromProfile -> Map(srFlag -> "yes"),
+      fromAdvisor -> Map(srFlag -> "1")).foreach { case (result, expected) =>
+      assert(result.invalidFlagValues === expected)
+      assert(result.impersonationConf === Map.empty)
+      // the other flag is still resolved
+      assert(result.resolvedFlagValues === Map(impalaFlag -> "false"))
+      assert(result.forbiddenKeys === Set.empty)
+    }
+    // an empty value is no mode statement, as before: the next source decides
+    assert(jdbcDecision(
+      confOverlay = Map(srFlag -> ""),
+      sessionConf =
+        KyuubiConf(false).set(ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED, true))
+      .resolvedFlagValues === Map(srFlag -> "true", impalaFlag -> "false"))
   }
 }

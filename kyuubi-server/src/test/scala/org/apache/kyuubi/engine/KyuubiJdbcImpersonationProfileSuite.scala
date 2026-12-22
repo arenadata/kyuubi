@@ -35,6 +35,7 @@ class KyuubiJdbcImpersonationProfileSuite extends WithKyuubiServer with HiveJDBC
 
   private val profileName = "sr_imp_it"
   private val profilePrefix = s"kyuubi.engine.profile.$profileName"
+  private val typoProfile = "sr_typo_it"
 
   override protected lazy val conf: KyuubiConf = {
     val serverConf = KyuubiConf()
@@ -42,6 +43,9 @@ class KyuubiJdbcImpersonationProfileSuite extends WithKyuubiServer with HiveJDBC
       .set(ENGINE_TYPE, "SPARK_SQL")
       .set(ENGINE_SHARE_LEVEL, "USER")
       .set(ENGINE_IDLE_TIMEOUT, 60000L)
+      // one connection per user: a rejected session must give its slot back, or the next
+      // attempt is refused by the limiter instead of reaching the policy
+      .set(SERVER_LIMIT_CONNECTIONS_PER_USER, 1)
     serverConf
       .set(s"$profilePrefix.type", "JDBC")
       .set(
@@ -52,24 +56,39 @@ class KyuubiJdbcImpersonationProfileSuite extends WithKyuubiServer with HiveJDBC
         s"$profilePrefix.conf.${ENGINE_JDBC_CONNECTION_PROVIDER.key}",
         "org.apache.kyuubi.engine.jdbc.starrocks.StarRocksConnectionProvider")
       .set(s"$profilePrefix.conf.${ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED.key}", "true")
+    // the same engine with an operator typo in the flag
+    serverConf
+      .set(s"kyuubi.engine.profile.$typoProfile.type", "JDBC")
+      .set(
+        s"kyuubi.engine.profile.$typoProfile.conf" +
+          s".${ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED.key}",
+        "tru")
   }
 
   override protected def jdbcUrl: String = getJdbcUrl
 
-  private def assertRejected(settings: Map[String, String], rejectedKey: String): Unit = {
+  private def guard(key: String): String =
+    s"session settings [$key] are managed by the server"
+
+  // the message is matched on a part the Hive client's own echo of the JDBC URL cannot
+  // contain: the bracketed key list, or the invalid-boolean report
+  private def assertRejected(settings: Map[String, String], message: String): Unit = {
     val sessionCount = server.backendService.sessionManager.getActiveUserSessionCount
     val error = intercept[SQLException] {
       withSessionConf(Map.empty)(settings)(Map.empty) {
         DriverManager.getConnection(jdbcUrlWithConf, user, password).close()
       }
     }
-    // the bracketed form appears only in the guard's message: the Hive client error also
-    // echoes the whole JDBC URL, so the bare key would match a session that was not rejected
-    assert(
-      error.getMessage.contains(s"session settings [$rejectedKey] are managed by the server"),
-      error.getMessage)
-    // the failed session must not hold the slot
+    assert(error.getMessage.contains(message), error.getMessage)
+    // the failed session must not hold the slot: the count is back and the same rejection
+    // is reached again - a leaked slot would answer with the limiter's error this time
     assert(server.backendService.sessionManager.getActiveUserSessionCount === sessionCount)
+    val again = intercept[SQLException] {
+      withSessionConf(Map.empty)(settings)(Map.empty) {
+        DriverManager.getConnection(jdbcUrlWithConf, user, password).close()
+      }
+    }
+    assert(again.getMessage.contains(message), again.getMessage)
   }
 
   test("a profile-selected JDBC engine rejects client connection settings before launch") {
@@ -77,7 +96,7 @@ class KyuubiJdbcImpersonationProfileSuite extends WithKyuubiServer with HiveJDBC
       Map(
         ENGINE_PROFILE.key -> profileName,
         "kyuubi.engine.jdbc.connection.url" -> "jdbc:mariadb://evil:9030/db"),
-      "kyuubi.engine.jdbc.connection.url")
+      guard("kyuubi.engine.jdbc.connection.url"))
   }
 
   test("a client cannot opt out of the profile's impersonation flag") {
@@ -88,7 +107,16 @@ class KyuubiJdbcImpersonationProfileSuite extends WithKyuubiServer with HiveJDBC
         ENGINE_PROFILE.key -> profileName,
         ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED.key -> "false",
         "kyuubi.engine.jdbc.connection.url" -> "jdbc:mariadb://evil:9030/db"),
-      "kyuubi.engine.jdbc.connection.url")
+      guard("kyuubi.engine.jdbc.connection.url"))
+  }
+
+  test("a flag that is not a boolean rejects the session instead of resolving to a default") {
+    // the typo sits in the profile: the server default is off, and a fallback to it would
+    // launch a plain engine that connects with its own account
+    assertRejected(
+      Map(ENGINE_PROFILE.key -> typoProfile),
+      s"Server setting is not a valid boolean for JDBC impersonation: " +
+        s"${ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED.key}='tru'")
   }
 
   test("an impersonated JDBC engine rejects a client that turns off the engine port auth") {
@@ -99,6 +127,6 @@ class KyuubiJdbcImpersonationProfileSuite extends WithKyuubiServer with HiveJDBC
       Map(
         ENGINE_PROFILE.key -> profileName,
         "kyuubi.engine.security.enabled" -> "false"),
-      "kyuubi.engine.security.enabled")
+      guard("kyuubi.engine.security.enabled"))
   }
 }

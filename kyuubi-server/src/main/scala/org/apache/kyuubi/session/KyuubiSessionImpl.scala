@@ -120,14 +120,7 @@ class KyuubiSessionImpl(
     profileConf = engineProfile.map(_.conf),
     sessionConf = sessionConf)
 
-  optimizedConf.foreach {
-    case (USE_CATALOG, _) =>
-    case (USE_DATABASE, _) =>
-    case (key, _)
-        if sessionConfDecision.forbiddenKeys.contains(
-          key.trim.toLowerCase(java.util.Locale.ROOT)) =>
-    case (key, value) => sessionConf.set(key, value)
-  }
+  SessionConfPolicy.applyLaunchConf(sessionConf, optimizedConf, sessionConfDecision)
 
   private lazy val engineCredentials = renewEngineCredentials()
 
@@ -169,6 +162,15 @@ class KyuubiSessionImpl(
 
   override def open(): Unit = handleSessionException {
     traceMetricsOnOpen()
+
+    if (sessionConfDecision.invalidFlagValues.nonEmpty) {
+      // an operator value that names no mode is not guessed: falling back to a default
+      // would launch the engine in a mode the operator never chose
+      val values = sessionConfDecision.invalidFlagValues.toSeq.sortBy(_._1)
+        .map { case (key, value) => s"$key='$value'" }.mkString(", ")
+      throw KyuubiSQLException(
+        s"Server setting is not a valid boolean for JDBC impersonation: $values")
+    }
 
     if (sessionConfDecision.forbiddenKeys.nonEmpty) {
       // raised here rather than in the constructor: a constructor throw would leak the
