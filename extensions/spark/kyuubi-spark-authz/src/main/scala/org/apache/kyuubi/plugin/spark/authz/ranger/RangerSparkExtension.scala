@@ -42,10 +42,13 @@ import org.apache.kyuubi.plugin.spark.authz.rule.rowfilter.{FilterDataSourceV2St
  *  @since 1.6.0
  */
 class RangerSparkExtension extends (SparkSessionExtensions => Unit) {
-  SparkRangerAdminPlugin.initialize()
+  RangerSparkConfig.initializePlugin()
 
   override def apply(v1: SparkSessionExtensions): Unit = {
-    v1.injectCheckRule(AuthzConfigurationChecker)
+    v1.injectCheckRule { session =>
+      SparkRangerAdminPlugin.registerAuditListener(session.sparkContext)
+      AuthzConfigurationChecker(session)
+    }
     // RuleFunctionAuthorization should use injectCheckRule instead of injectOptimizerRule,
     // because ConstantFolding will optimize deterministic UDFs with foldable
     // inputs (e.g., literals), replacing them with their results and bypassing permission checks.
