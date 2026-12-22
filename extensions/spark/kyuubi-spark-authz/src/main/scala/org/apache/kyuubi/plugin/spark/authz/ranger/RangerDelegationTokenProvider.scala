@@ -34,12 +34,20 @@ class RangerDelegationTokenProvider extends HadoopDelegationTokenProvider {
 
   private val PROPERTY_PREFIX = "ranger.plugin.spark"
 
-  private lazy val adminClient = {
-    val conf = SparkRangerAdminPlugin.getRangerConf
-    val serviceName = conf.get(PROPERTY_PREFIX + ".service.name", "spark")
-    val client = new RangerAdminRESTClient()
-    client.init(serviceName, "sparkSubmit", PROPERTY_PREFIX, conf)
-    client
+  private lazy val rangerConf = RangerSparkConfig.forTokens()
+
+  private lazy val adminClient = rangerConf.flatMap { conf =>
+    val url = conf.getTrimmed(PROPERTY_PREFIX + ".policy.rest.url")
+    if (url == null || url.isEmpty) {
+      LOG.warn("Cannot obtain Ranger delegation token: " +
+        PROPERTY_PREFIX + ".policy.rest.url is not configured")
+      None
+    } else {
+      val serviceName = conf.get(PROPERTY_PREFIX + ".service.name", "spark")
+      val client = new RangerAdminRESTClient()
+      client.init(serviceName, "sparkSubmit", PROPERTY_PREFIX, conf)
+      Some(client)
+    }
   }
 
   override def serviceName: String = "ranger"
@@ -47,7 +55,7 @@ class RangerDelegationTokenProvider extends HadoopDelegationTokenProvider {
   override def delegationTokensRequired(
       sparkConf: SparkConf,
       hadoopConf: Configuration): Boolean = {
-    UserGroupInformation.isSecurityEnabled
+    UserGroupInformation.isSecurityEnabled && rangerConf.isDefined
   }
 
   override def obtainDelegationTokens(
@@ -55,20 +63,16 @@ class RangerDelegationTokenProvider extends HadoopDelegationTokenProvider {
       sparkConf: SparkConf,
       creds: Credentials): Option[Long] = {
     try {
-      val rangerUrl = SparkRangerAdminPlugin.getRangerConf
-        .get(PROPERTY_PREFIX + ".policy.rest.url")
-
-      if (rangerUrl == null || rangerUrl.isEmpty) {
-        LOG.warn("Cannot obtain Ranger delegation token: " +
-          PROPERTY_PREFIX + ".policy.rest.url is not configured")
-        return None
+      val client = adminClient match {
+        case Some(c) => c
+        case None => return None
       }
 
       val renewer = DTokenUtils.getTokenRenewer(sparkConf, hadoopConf)
 
-      LOG.info(s"Obtaining Ranger delegation token from $rangerUrl, renewer=$renewer")
+      LOG.info(s"Obtaining Ranger delegation token, renewer=$renewer")
 
-      val token = adminClient.getDelegationToken(renewer)
+      val token = client.getDelegationToken(renewer)
 
       creds.addToken(token.getService, token)
 
