@@ -34,6 +34,37 @@ Use `discovery.mode` to choose how Kyuubi finds engines.
 Spark Connect requires ZooKeeper discovery and a single Kyuubi replica.
 It stores client tokens in a local SQLite database. The chart does not support REST.
 
+### Kubernetes discovery with one release per user or team
+
+A pod that goes away ends every session it holds, whatever the replica count, and one team's load
+needs no sharing out. So each user or team gets its own release with one replica:
+
+```shell
+helm install kyuubi-analytics charts/kyuubi -n analytics \
+  --set discovery.kubernetes.labelSelector=app.apache.org/team=analytics
+```
+
+Each release sees only its own team's Services - by namespace
+(`discovery.kubernetes.namespaces`) or by label (`discovery.kubernetes.labelSelector`; a Service
+must still carry `app.apache.org/discovery` for its type) - and the
+`kyuubi.apache.org/users` annotation narrows a profile further to some of the team.
+Before upgrading, move `discovery.namespaces`, `discovery.labelSelector` and
+`discovery.annotationPrefix` under `discovery.kubernetes`. The chart rejects
+the old paths even when Spark Connect is disabled.
+
+Clients connect to the release's Service:
+
+```
+jdbc:hive2://kyuubi-analytics-thrift-binary.analytics.svc:10009/
+```
+
+From outside the cluster, make that Service a `LoadBalancer` or `NodePort`
+(`server.thriftBinary.service.type`).
+
+A rollout starts the new pod before stopping the old one: the old pod's sessions still end, but
+their clients can reconnect at once. When the pod or its node fails, the server is gone until
+Kubernetes starts another one.
+
 ### ZooKeeper discovery
 
 Omitting `discovery.mode` selects Kubernetes Service discovery. To use the native
@@ -92,37 +123,6 @@ Keep `spark.kubernetes.namespace` equal to the release namespace.
 With `serviceAccount.create: false`, supply `serviceAccount.name` and provision
 both that account and `<release>-driver` in advance. With `rbac.create: false`,
 manage driver identity, Spark settings and permissions externally.
-
-### Kubernetes discovery with one release per user or team
-
-A pod that goes away ends every session it holds, whatever the replica count, and one team's load
-needs no sharing out. So each user or team gets its own release with one replica:
-
-```shell
-helm install kyuubi-analytics charts/kyuubi -n analytics \
-  --set discovery.kubernetes.labelSelector=app.apache.org/team=analytics
-```
-
-Each release sees only its own team's Services - by namespace
-(`discovery.kubernetes.namespaces`) or by label (`discovery.kubernetes.labelSelector`; a Service
-must still carry `app.apache.org/discovery` for its type) - and the
-`kyuubi.apache.org/users` annotation narrows a profile further to some of the team.
-Before upgrading, move `discovery.namespaces`, `discovery.labelSelector` and
-`discovery.annotationPrefix` under `discovery.kubernetes`. The chart rejects
-the old paths even when Spark Connect is disabled.
-
-Clients connect to the release's Service:
-
-```
-jdbc:hive2://kyuubi-analytics-thrift-binary.analytics.svc:10009/
-```
-
-From outside the cluster, make that Service a `LoadBalancer` or `NodePort`
-(`server.thriftBinary.service.type`).
-
-A rollout starts the new pod before stopping the old one: the old pod's sessions still end, but
-their clients can reconnect at once. When the pod or its node fails, the server is gone until
-Kubernetes starts another one.
 
 ## Requirements
 
