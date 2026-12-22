@@ -66,28 +66,34 @@ class KyuubiSessionImpl(
       normalizedConf)
 
   /**
-   * The client's session settings without [[KyuubiSessionImpl.SERVER_ONLY_CONF_KEYS]]: those
-   * come only from the server configuration (defaults, user defaults, engine profiles).
+   * The client's session settings without the unconditionally server-only keys (see
+   * [[SessionConfPolicy.partitionServerOnly]]): those come only from the server
+   * configuration (defaults, user defaults, engine profiles).
    */
   private val clientConf: Map[String, String] = {
-    val (dropped, kept) = KyuubiSessionImpl.partitionServerOnly(normalizedConf)
+    val (dropped, kept) = SessionConfPolicy.partitionServerOnly(normalizedConf)
     if (dropped.nonEmpty) {
       warn(s"Ignoring server-only session settings sent by $user: ${dropped.keys.mkString(", ")}")
     }
     kept
   }
 
-  private[kyuubi] val optimizedConf: Map[String, String] = {
-    val confOverlay = sessionManager.sessionConfAdvisor.map(_.getConfOverlay(
+  // the advisor is consulted once and sees the client conf without the server-only keys:
+  // an echoing plugin then cannot hand a dropped key back, and a refreshed plugin cache
+  // cannot produce a different overlay within one session; a null advisor result keeps the
+  // upstream behavior of falling back to the client conf
+  private[kyuubi] val confOverlay: Option[Map[String, String]] =
+    Option(sessionManager.sessionConfAdvisor.map(_.getConfOverlay(
       user,
-      normalizedConf.asJava).asScala).reduce(_ ++ _)
-    val mergedConf =
-      if (confOverlay != null) {
-        clientConf ++ confOverlay
-      } else {
+      clientConf.asJava).asScala).reduce(_ ++ _)).map(_.toMap)
+
+  private[kyuubi] val optimizedConf: Map[String, String] = {
+    val mergedConf = confOverlay match {
+      case Some(overlay) => clientConf ++ overlay
+      case None =>
         warn(s"the server plugin return null value for user: $user, ignore it")
         clientConf
-      }
+    }
     engineProfile match {
       case Some(profile) =>
         // A profile supplies engine type, env, Kyuubi session vars and engine-native config as
@@ -99,11 +105,22 @@ class KyuubiSessionImpl(
     }
   }
 
-  optimizedConf.foreach {
-    case (USE_CATALOG, _) =>
-    case (USE_DATABASE, _) =>
-    case (key, value) => sessionConf.set(key, value)
-  }
+  // Resolved once, see SessionConfPolicy.decide: the JDBC client settings are only guarded
+  // when the session actually resolves to a JDBC engine with impersonation on. Matched
+  // against the client conf after normalization and before the server-only filtering -
+  // validateAndNormalizeConf has already stripped the `set:hiveconf:` prefixes, so they
+  // cannot bypass it. The decision is taken here, strict and before the session
+  // defaults are overwritten with the optimized conf: it reads them, and must not depend on
+  // the moment it is first used. A forbidden client setting is refused in open(), not here:
+  // a constructor failure would leak the SessionLimiter slot taken before createSession.
+  private val sessionConfDecision = SessionConfPolicy.decide(
+    normalizedConf = normalizedConf,
+    clientConf = clientConf,
+    confOverlay = confOverlay.getOrElse(Map.empty),
+    profileConf = engineProfile.map(_.conf),
+    sessionConf = sessionConf)
+
+  SessionConfPolicy.applyLaunchConf(sessionConf, optimizedConf, sessionConfDecision)
 
   private lazy val engineCredentials = renewEngineCredentials()
 
@@ -146,6 +163,26 @@ class KyuubiSessionImpl(
   override def open(): Unit = handleSessionException {
     traceMetricsOnOpen()
 
+    if (sessionConfDecision.invalidFlagValues.nonEmpty) {
+      // an operator value that names no mode is not guessed: falling back to a default
+      // would launch the engine in a mode the operator never chose
+      val values = sessionConfDecision.invalidFlagValues.toSeq.sortBy(_._1)
+        .map { case (key, value) => s"$key='$value'" }.mkString(", ")
+      throw KyuubiSQLException(
+        s"Server setting is not a valid boolean for JDBC impersonation: $values")
+    }
+
+    if (sessionConfDecision.forbiddenKeys.nonEmpty) {
+      // raised here rather than in the constructor: a constructor throw would leak the
+      // SessionLimiter slot taken in openSession, and the metrics close would fire without
+      // its open; raised before anything touches the engine, async launch included
+      val keys = sessionConfDecision.forbiddenKeys.toSeq.sorted.mkString("[", ", ", "]")
+      throw KyuubiSQLException(
+        s"Client session settings $keys " +
+          "are managed by the server while JDBC impersonation is enabled " +
+          s"(${sessionConfDecision.flagNames.mkString(", ")})")
+    }
+
     checkSessionAccessPathURIs()
 
     // we should call super.open before running launch engine operation
@@ -172,8 +209,10 @@ class KyuubiSessionImpl(
           FRONTEND_PROTOCOLS.key,
           sessionManager.getConf.get(FRONTEND_PROTOCOLS).mkString(","))
 
-        var openEngineSessionConf =
-          optimizedConf ++ Map(KYUUBI_SESSION_HANDLE_KEY -> handle.identifier.toString)
+        var openEngineSessionConf = SessionConfPolicy.assembleEngineSessionOverlay(
+          optimizedConf,
+          handle.identifier.toString,
+          sessionConfDecision)
         if (engineCredentials.nonEmpty) {
           sessionConf.set(KYUUBI_ENGINE_CREDENTIALS_KEY, engineCredentials)
           openEngineSessionConf =
@@ -370,21 +409,4 @@ class KyuubiSessionImpl(
     if (client.engineConnectionClosed) return false
     !client.remoteEngineBroken
   }
-}
-
-object KyuubiSessionImpl {
-
-  /**
-   * Session settings a client must not choose because they decide which identity the engine
-   * uses: with Impala impersonation off, the JDBC engine runs the session in Impala as the
-   * Kyuubi service user.
-   */
-  val SERVER_ONLY_CONF_KEYS: Set[String] = Set(ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED.key)
-
-  /** (server-only settings, the rest) of a client session configuration. */
-  private[session] def partitionServerOnly(
-      conf: Map[String, String]): (Map[String, String], Map[String, String]) =
-    conf.partition { case (key, _) =>
-      SERVER_ONLY_CONF_KEYS.exists(_.equalsIgnoreCase(key.trim))
-    }
 }

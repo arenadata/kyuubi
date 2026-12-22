@@ -17,7 +17,7 @@
 package org.apache.kyuubi.engine.jdbc.session
 
 import org.apache.kyuubi.config.KyuubiConf
-import org.apache.kyuubi.config.KyuubiConf.ENGINE_SHARE_LEVEL
+import org.apache.kyuubi.config.KyuubiConf.{ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED, ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED, ENGINE_SHARE_LEVEL}
 import org.apache.kyuubi.config.KyuubiReservedKeys.KYUUBI_SESSION_HANDLE_KEY
 import org.apache.kyuubi.engine.ShareLevel
 import org.apache.kyuubi.engine.jdbc.JdbcSQLEngine
@@ -36,6 +36,16 @@ class JdbcSessionManager(name: String)
   override lazy val operationManager: OperationManager = new JdbcOperationManager(conf)
 
   override def initialize(conf: KyuubiConf): Unit = {
+    // operator validation, before the engine registers anywhere: the two flags select
+    // different impersonation mechanisms (EXECUTE AS vs impala.doas.user), and a provider
+    // cannot serve both at once
+    if (conf.get(ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED) &&
+      conf.get(ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED)) {
+      throw new IllegalArgumentException(
+        s"${ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED.key} and " +
+          s"${ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED.key} cannot both be enabled: " +
+          "they select different impersonation mechanisms")
+    }
     this.conf = conf
     super.initialize(conf)
   }
