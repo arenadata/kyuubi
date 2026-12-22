@@ -56,7 +56,7 @@ watch permissions. Configure engine sharing and authentication through
 Migrate any previous top-level Kerberos, LDAP and TLS settings before upgrading.
 The discovery switch does not enable authentication or TLS.
 
-### Spark Connect
+#### Spark Connect
 
 Add this to `zookeeper.yaml` to expose gRPC on `<release>-spark-connect`:
 
@@ -70,13 +70,18 @@ server:
 All TCP probes use the Spark Connect port when enabled. The chart requires
 one replica, selects Recreate and initializes SQLite in an emptyDir.
 Replacing the Pod discards the database. The image must include Spark Connect
-and SQLite JDBC. Configure the Spark master, image and namespace in `kyuubiConf.defaults`.
+and SQLite JDBC. Configure an engine profile in `kyuubiConf.defaults` as in the
+Kyuubi docs: the profile conf needs `spark.master`, the image and the namespace,
+or the engine stays in local mode.
 
-### Spark permissions in ZooKeeper mode
+#### Spark permissions
 
 With `rbac.create: true`, the chart creates two Roles and RoleBindings in the
 release namespace. Both accounts manage Pods, Services and ConfigMaps.
-Only the server can create Secrets. The driver receives no direct Secret API
+The server Role also creates and patches NetworkPolicies for the per-application
+policy that Spark 4.2 submit creates. Only the server can create Secrets, and
+only the server patches them: Spark updates delegation-token Secrets with a
+server-side-apply patch. The driver receives no direct Secret API
 permissions. The chart sets `spark.kubernetes.authenticate.driver.serviceAccountName`
 to `<release>-driver`. Remove that property from `kyuubiConf.defaults` before upgrading.
 The chart sets `kyuubi.kubernetes.namespace` to the release namespace even when RBAC creation is disabled.

@@ -102,6 +102,7 @@ not from the command line, so they cannot go into args.
 {{- if eq $mode "zookeeper" }}
   {{- $owned = append $owned "kyuubi.kubernetes.namespace" }}
   {{- if .Values.rbac.create }}
+    {{- $owned = append $owned "spark.kubernetes.namespace" }}
     {{- $owned = append $owned "spark.kubernetes.authenticate.driver.serviceAccountName" }}
   {{- end }}
 {{- end }}

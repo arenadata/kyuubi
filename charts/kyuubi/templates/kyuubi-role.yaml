@@ -27,9 +27,12 @@ metadata:
 rules:
   {{- if eq $.Values.discovery.mode "zookeeper" }}
   {{- include "kyuubi.sparkRules" "submit" | nindent 2 }}
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "patch"]
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["create"]
+    verbs: ["create", "patch"]
   {{- else }}
   - apiGroups: [""]
     resources: ["services"]
