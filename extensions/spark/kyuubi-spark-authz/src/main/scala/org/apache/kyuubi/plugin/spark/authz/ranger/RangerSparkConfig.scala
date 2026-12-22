@@ -28,7 +28,7 @@ import org.slf4j.LoggerFactory
 private[ranger] object RangerSparkConfig {
   private val LOG = LoggerFactory.getLogger(getClass)
   private val securityFile = "ranger-spark-security.xml"
-  private val legacyFile = "xasecure-spark-security.xml"
+  private val adminUrl = "ranger.plugin.spark.policy.rest.url"
 
   // Match RangerConfiguration's class loader and working-directory fallback.
   private def securityResource(loader: ClassLoader): Option[java.net.URL] = {
@@ -36,9 +36,8 @@ private[ranger] object RangerSparkConfig {
       .orElse(Option(loader.getResource("/" + securityFile)))
       .orElse {
         val file = new File(securityFile)
-        if (file.exists()) Some(file.toURI.toURL) else None
+        if (file.isFile) Some(file.toURI.toURL) else None
       }
-      .orElse(Option(loader.getResource(legacyFile)))
   }
 
   // Token discovery runs before SparkSession creation, even without RangerSparkExtension.
@@ -68,14 +67,21 @@ private[ranger] object RangerSparkConfig {
 
   def initializePlugin(): Unit = initializePlugin(classOf[RangerConfiguration].getClassLoader)
 
+  private[ranger] def validateSettings(conf: Configuration, serviceName: String): Unit = {
+    if (conf.getTrimmedStrings(adminUrl).forall(_.isEmpty)) {
+      throw new IllegalArgumentException(s"Missing $adminUrl")
+    }
+    if (Option(serviceName).forall(_.trim.isEmpty)) {
+      throw new IllegalArgumentException("Missing ranger.plugin.spark.service.name")
+    }
+  }
+
   def initializePlugin(loader: ClassLoader): Unit = {
     try {
       val resource = securityResource(loader)
         .getOrElse(throw new IllegalStateException(s"Missing $securityFile"))
       resource.openStream().close()
-      if (Option(SparkRangerAdminPlugin.getServiceName).forall(_.trim.isEmpty)) {
-        throw new IllegalArgumentException("Missing ranger.plugin.spark.service.name")
-      }
+      validateSettings(SparkRangerAdminPlugin.getRangerConf, SparkRangerAdminPlugin.getServiceName)
       SparkRangerAdminPlugin.initialize()
     } catch {
       case NonFatal(e) => throw initializationError(e)

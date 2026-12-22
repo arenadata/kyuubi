@@ -19,6 +19,7 @@ package org.apache.kyuubi.plugin.spark.authz.ranger
 
 import java.net.URL
 
+import org.apache.hadoop.conf.Configuration
 // scalastyle:off
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -39,6 +40,40 @@ class RangerSparkConfigSuite extends AnyFunSuite {
       assert(error.getMessage.contains("RangerSparkExtension"))
       assert(error.getMessage.contains("ranger-spark-security.xml"))
     }
+  }
+
+  test("legacy security XML is not considered for tokens or authorization") {
+    var legacyLookups = 0
+    val legacyOnly = new ClassLoader(null) {
+      override def getResource(name: String): URL = {
+        if (name.contains("xasecure")) legacyLookups += 1
+        null
+      }
+    }
+    assert(RangerSparkConfig.forTokens(legacyOnly).isEmpty)
+    val error = intercept[IllegalStateException] {
+      RangerSparkConfig.initializePlugin(legacyOnly)
+    }
+    assert(error.getMessage.contains("ranger-spark-security.xml"))
+    assert(legacyLookups == 0)
+  }
+
+  test("authorization requires a nonempty Ranger Admin URL and a service name") {
+    val conf = new Configuration(false)
+    val key = "ranger.plugin.spark.policy.rest.url"
+    Seq("", "   ", " , , ").foreach { value =>
+      conf.set(key, value)
+      val error = intercept[IllegalArgumentException] {
+        RangerSparkConfig.validateSettings(conf, "spark")
+      }
+      assert(error.getMessage.contains(key))
+    }
+    conf.set(key, "http://admin1:6080,http://admin2:6080")
+    val error = intercept[IllegalArgumentException] {
+      RangerSparkConfig.validateSettings(conf, null)
+    }
+    assert(error.getMessage.contains("ranger.plugin.spark.service.name"))
+    RangerSparkConfig.validateSettings(conf, "spark")
   }
 
   test("a security resource that cannot be opened is not a valid configuration") {
