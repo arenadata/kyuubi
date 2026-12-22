@@ -40,21 +40,17 @@ class SolrDelegationTokenProvider extends HadoopDelegationTokenProvider {
 
   private val AUDIT_DEST_PREFIX = "xasecure.audit.destination.solr"
   private val PROP_JAVA_SECURITY_AUTH_LOGIN_CONFIG = "java.security.auth.login.config"
+  private lazy val tokenConfig = RangerSparkConfig.forTokens()
 
   override def serviceName: String = "solr"
 
   override def delegationTokensRequired(
       sparkConf: SparkConf,
       hadoopConf: Configuration): Boolean = {
-    UserGroupInformation.isSecurityEnabled && {
-      try {
-        val conf = SparkRangerAdminPlugin.getRangerConf
-        val enabled = conf.get(AUDIT_DEST_PREFIX)
-        enabled != null &&
-          (enabled.equalsIgnoreCase("true") || enabled.equalsIgnoreCase("enabled"))
-      } catch {
-        case NonFatal(_) => false
-      }
+    UserGroupInformation.isSecurityEnabled && tokenConfig.exists { conf =>
+      val enabled = conf.get(AUDIT_DEST_PREFIX)
+      enabled != null &&
+      (enabled.equalsIgnoreCase("true") || enabled.equalsIgnoreCase("enabled"))
     }
   }
 
@@ -63,7 +59,10 @@ class SolrDelegationTokenProvider extends HadoopDelegationTokenProvider {
       sparkConf: SparkConf,
       creds: Credentials): Option[Long] = {
     try {
-      val rangerConf = SparkRangerAdminPlugin.getRangerConf
+      val rangerConf = tokenConfig match {
+        case Some(conf) => conf
+        case None => return None
+      }
 
       val urls = rangerConf.get(AUDIT_DEST_PREFIX + ".urls")
       val zkHosts = rangerConf.get(AUDIT_DEST_PREFIX + ".zookeepers")
@@ -87,7 +86,8 @@ class SolrDelegationTokenProvider extends HadoopDelegationTokenProvider {
 
       if (System.getProperty(PROP_JAVA_SECURITY_AUTH_LOGIN_CONFIG) == null) {
         val forceInMemory = rangerConf.getBoolean(
-          AUDIT_DEST_PREFIX + ".force.use.inmemory.jaas.config", false)
+          AUDIT_DEST_PREFIX + ".force.use.inmemory.jaas.config",
+          false)
         if (forceInMemory) {
           System.setProperty(PROP_JAVA_SECURITY_AUTH_LOGIN_CONFIG, "/dev/null")
         }
@@ -125,8 +125,10 @@ class SolrDelegationTokenProvider extends HadoopDelegationTokenProvider {
       }
     } catch {
       case NonFatal(e) =>
-        LOG.warn("Failed to obtain Solr delegation token. " +
-          "If Solr audit is not used, set spark.security.credentials.solr.enabled=false", e)
+        LOG.warn(
+          "Failed to obtain Solr delegation token. " +
+            "If Solr audit is not used, set spark.security.credentials.solr.enabled=false",
+          e)
         None
     }
   }
