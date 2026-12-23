@@ -18,12 +18,14 @@
 package org.apache.kyuubi.operation
 
 import java.io.IOException
-import java.net.{InetSocketAddress, Socket}
+import java.net.{InetAddress, InetSocketAddress, ServerSocket, Socket}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.sql.{Connection, SQLException}
 import java.util.Properties
+import java.util.concurrent.atomic.AtomicInteger
 
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.security.alias.CredentialProviderFactory
@@ -271,6 +273,47 @@ class KyuubiEngineSslRollingUpgradeSuite extends KyuubiFunSuite {
     assert(mismatchWarnings(appender, tlsEngine).size === 1)
     assertDeregistered(tlsEngine)
     assertStops(tlsEngine, Some(plainEngine))
+  }
+
+  test("rolled back, a server without engine TLS never connects to the TLS engine") {
+    val space = engineThrough(plainServer).space
+    val connections = new AtomicInteger()
+    val listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress)
+    val acceptor = new Thread(
+      new Runnable {
+        override def run(): Unit =
+          while (!listener.isClosed) {
+            Try(listener.accept()).foreach { socket =>
+              connections.incrementAndGet()
+              socket.close()
+            }
+          }
+      },
+      "engine-ssl-rolling-upgrade-suite-tls-engine")
+    acceptor.setDaemon(true)
+    acceptor.start()
+    try {
+      val hostPort = s"${listener.getInetAddress.getHostAddress}:${listener.getLocalPort}"
+      val refId = "tls-engine-of-another-server"
+      withDiscoveryClient(plainServer.getConf) { client =>
+        // the listener takes the place of the engines in the space
+        client.getServiceNodesInfo(space, silent = true)
+          .foreach(node => client.delete(s"$space/${node.nodeName}"))
+        client.startSecretNode(
+          "PERSISTENT",
+          s"$space/serverUri=$hostPort;$KYUUBI_ENGINE_TRANSPORT_SSL=true;refId=$refId",
+          hostPort)
+      }
+
+      val plainEngine = engineThrough(plainServer)
+      assert(!plainEngine.tls)
+      assertDeregistered(Engine(space, refId, "127.0.0.1", listener.getLocalPort, tls = true))
+      // the credentials are the first thing a plaintext connection sends
+      assert(connections.get === 0)
+    } finally {
+      listener.close()
+      acceptor.join(5000)
+    }
   }
 
   test("without retries the client gets the TLS mismatch and the engine is deregistered") {

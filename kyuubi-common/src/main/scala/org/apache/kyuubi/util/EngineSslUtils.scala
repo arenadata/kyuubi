@@ -18,7 +18,7 @@
 package org.apache.kyuubi.util
 
 import java.io.{EOFException, IOException}
-import java.net.{InetAddress, SocketTimeoutException}
+import java.net.{InetAddress, InetSocketAddress, Socket, SocketTimeoutException}
 import java.nio.file.{Files, Paths}
 import java.security.{GeneralSecurityException, KeyStore, KeyStoreException}
 import java.security.cert.{CertificateExpiredException, CertificateNotYetValidException, CertPathBuilderException, CertPathValidatorException}
@@ -32,8 +32,7 @@ import org.apache.kyuubi.Logging
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
 import org.apache.kyuubi.service.TBinaryFrontendService
-import org.apache.kyuubi.shaded.thrift.transport.{TServerSocket, TSocket, TSSLTransportFactory, TTransportException}
-import org.apache.kyuubi.shaded.thrift.transport.TSSLTransportFactory.TSSLTransportParameters
+import org.apache.kyuubi.shaded.thrift.transport.{TServerSocket, TSocket, TTransportException}
 
 /**
  * Key material and TLS policy of the listeners of an engine, loaded once. The Thrift and the
@@ -54,7 +53,7 @@ final class EngineSslServerMaterial private[util] (
     val cipherSuites: Seq[String])
 
 /**
- * A key store or trust store file with what Thrift needs to load it. The password is resolved
+ * A key store file with what Thrift needs to load it. The password is resolved
  * once, from the configuration or a Hadoop credential provider, and never printed.
  */
 final private[util] class StoreFile(
@@ -68,9 +67,7 @@ final private[util] class StoreFile(
 /**
  * Trust material the Kyuubi server uses to open TLS connections to engines.
  *
- * @param trustManagers verify the engine certificates on the gRPC channel and the UI proxy
- * @param trustStore the trust store the Thrift connections load through Thrift, None for the
- *                   JVM default trust store
+ * @param trustManagers verify the engine certificates
  * @param trustSource the trust store path, or a description of the JVM default trust store,
  *                    only used in messages
  * @param protocols the TLS protocol versions the connections enable, the JVM defaults if empty
@@ -78,12 +75,11 @@ final private[util] class StoreFile(
  */
 final class EngineSslClientContext(
     val trustManagers: Array[TrustManager],
-    private[util] val trustStore: Option[StoreFile],
     val trustSource: String,
     val protocols: Seq[String] = Nil,
     val cipherSuites: Seq[String] = Nil) {
 
-  // built once, so that TLS sessions can be resumed across UI proxy connections
+  // built once, so that TLS sessions can be resumed across connections
   val sslContext: SSLContext = {
     val context = SSLContext.getInstance("TLS")
     context.init(null, trustManagers, null)
@@ -195,8 +191,7 @@ object EngineSslUtils extends Logging {
    * trust store path, the JVM default trust store is used.
    */
   def loadClientContext(serverConf: KyuubiConf): EngineSslClientContext = {
-    val algorithm = TrustManagerFactory.getDefaultAlgorithm
-    val tmf = TrustManagerFactory.getInstance(algorithm)
+    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm)
     serverConf.get(ENGINE_SSL_TRUSTSTORE_PATH) match {
       case Some(path) =>
         val storeType =
@@ -217,14 +212,10 @@ object EngineSslUtils extends Logging {
               s"certificate; a PKCS12 trust store needs ${ENGINE_SSL_TRUSTSTORE_PASSWORD.key}")
         }
         tmf.init(trustStore)
-        clientContext(
-          serverConf,
-          tmf.getTrustManagers,
-          Some(new StoreFile(path, password, storeType, algorithm)),
-          path)
+        clientContext(serverConf, tmf.getTrustManagers, path)
       case None =>
         tmf.init(null: KeyStore)
-        clientContext(serverConf, tmf.getTrustManagers, None, JVM_DEFAULT_TRUST_SOURCE)
+        clientContext(serverConf, tmf.getTrustManagers, JVM_DEFAULT_TRUST_SOURCE)
     }
   }
 
@@ -234,7 +225,6 @@ object EngineSslUtils extends Logging {
   private def clientContext(
       serverConf: KyuubiConf,
       trustManagers: Array[TrustManager],
-      trustStore: Option[StoreFile],
       trustSource: String): EngineSslClientContext = {
     val probe = SSLContext.getInstance("TLS")
     probe.init(null, trustManagers, null)
@@ -250,7 +240,6 @@ object EngineSslUtils extends Logging {
       }
     new EngineSslClientContext(
       trustManagers,
-      trustStore,
       trustSource,
       protocols.toSeq,
       cipherSuites.toSeq)
@@ -304,54 +293,61 @@ object EngineSslUtils extends Logging {
   }
 
   /**
-   * Open a TLS connection to an engine with Thrift, which verifies the engine certificate chain
-   * and its host name, then restrict it to the protocols and cipher suites of the policy and
-   * complete the handshake here, so that a failure is explained. The returned socket is open,
-   * so a SASL transport wrapped around it does not open it again.
+   * Open a TLS connection to an engine, restricted to the protocols and cipher suites of the
+   * policy, and complete the handshake here, which verifies the engine certificate chain and its
+   * host name, so that a failure is explained. The TCP connection is opened first, because
+   * Thrift's TSSLTransportFactory cannot bound it. The returned socket is open, so a SASL
+   * transport wrapped around it does not open it again.
    *
    * @param socketTimeoutMs the read timeout once the connection is established, 0 for none
-   * @param handshakeTimeoutMs bounds the TLS handshake; the TCP connect has the OS timeout
+   * @param connectTimeoutMs bounds the TCP connect, and then each read of the TLS handshake
    */
   def openClientSocket(
       ctx: EngineSslClientContext,
       host: String,
       port: Int,
       socketTimeoutMs: Int,
-      handshakeTimeoutMs: Int,
+      connectTimeoutMs: Int,
       maxMessageSize: Int): TSocket = {
-    // the ConnectException cause is kept, the server retries on 'Connection refused'
-    val tSocket = ctx.trustStore match {
-      case Some(store) =>
-        val params = new TSSLTransportParameters()
-        params.setTrustStore(
-          store.path,
-          store.password.orNull,
-          store.managerAlgorithm,
-          store.storeType)
-        TSSLTransportFactory.getClientSocket(host, port, handshakeTimeoutMs, params)
-      case None =>
-        TSSLTransportFactory.getClientSocket(host, port, handshakeTimeoutMs)
-    }
-    val ssl = tSocket.getSocket.asInstanceOf[SSLSocket]
-    try {
-      val params = ssl.getSSLParameters
-      params.setEndpointIdentificationAlgorithm("HTTPS")
-      if (ctx.protocols.nonEmpty) params.setProtocols(ctx.protocols.toArray)
-      if (ctx.cipherSuites.nonEmpty) params.setCipherSuites(ctx.cipherSuites.toArray)
-      ssl.setSSLParameters(params)
-      ssl.startHandshake()
-      ssl.setSoTimeout(socketTimeoutMs)
-    } catch {
+    val tcpSocket = new Socket()
+    try tcpSocket.connect(new InetSocketAddress(host, port), connectTimeoutMs)
+    catch {
       case e: IOException =>
-        Try(tSocket.close())
+        Try(tcpSocket.close())
+        // the ConnectException cause is kept, the server retries on 'Connection refused'
         throw new TTransportException(
           TTransportException.NOT_OPEN,
-          describeHandshakeFailure(e, host, port, ctx, handshakeTimeoutMs),
+          s"Could not connect to engine $host:$port: ${e.getMessage}",
           e)
       case e: Throwable =>
-        Try(tSocket.close())
+        Try(tcpSocket.close())
         throw e
     }
+
+    val tSocket =
+      try {
+        tcpSocket.setSoTimeout(connectTimeoutMs)
+        val ssl = ctx.sslContext.getSocketFactory.createSocket(tcpSocket, host, port, true)
+          .asInstanceOf[SSLSocket]
+        val params = ssl.getSSLParameters
+        params.setEndpointIdentificationAlgorithm("HTTPS")
+        if (ctx.protocols.nonEmpty) params.setProtocols(ctx.protocols.toArray)
+        if (ctx.cipherSuites.nonEmpty) params.setCipherSuites(ctx.cipherSuites.toArray)
+        ssl.setSSLParameters(params)
+        ssl.startHandshake()
+        ssl.setSoTimeout(socketTimeoutMs)
+        new TSocket(ssl)
+      } catch {
+        case e: IOException =>
+          Try(tcpSocket.close())
+          throw new TTransportException(
+            TTransportException.NOT_OPEN,
+            describeHandshakeFailure(e, host, port, ctx, connectTimeoutMs),
+            e)
+        case e: Throwable =>
+          Try(tcpSocket.close())
+          throw e
+      }
 
     // the relocated Thrift only has TSocket(Socket), which takes a default TConfiguration
     val tConf = tSocket.getConfiguration

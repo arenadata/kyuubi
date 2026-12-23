@@ -18,7 +18,7 @@
 package org.apache.kyuubi.util
 
 import java.io.{EOFException, IOException}
-import java.net.{ConnectException, InetAddress, ServerSocket, SocketTimeoutException}
+import java.net.{ConnectException, InetAddress, ServerSocket, Socket, SocketTimeoutException}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.PosixFilePermission
@@ -26,6 +26,7 @@ import java.security.cert.{CertificateException, CertificateExpiredException}
 import java.util.Collections
 import javax.net.ssl.{SSLServerSocket, SSLSocket}
 
+import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration._
 import scala.util.Try
 
@@ -241,11 +242,10 @@ class EngineSslUtilsSuite extends KyuubiFunSuite {
     val jvmDefault = EngineSslUtils.loadClientContext(conf(Map.empty))
     assert(jvmDefault.trustSource === EngineSslUtils.JVM_DEFAULT_TRUST_SOURCE)
     assert(jvmDefault.trustManagers.nonEmpty)
-    assert(jvmDefault.trustStore.isEmpty)
 
     val custom = EngineSslUtils.loadClientContext(conf(serverSslConf(jksTrustStore)))
     assert(custom.trustSource === jksTrustStore.toString)
-    assert(custom.trustStore.map(_.path) === Some(jksTrustStore.toString))
+    withTlsServer(goodKeyStore)(port => connect(port, ctx = custom).close())
 
     // the CA of the test material is not in the JVM default trust store
     withTlsServer(goodKeyStore) { port =>
@@ -381,6 +381,39 @@ class EngineSslUtilsSuite extends KyuubiFunSuite {
     }
   }
 
+  test("an unreachable peer fails within the connect timeout") {
+    // nobody accepts, so once the backlog is full the kernel leaves new connections unanswered
+    val full = new ServerSocket(0, 1, InetAddress.getLoopbackAddress)
+    val pending = ArrayBuffer[Socket]()
+    def fillBacklog(): Boolean = (1 to 20).exists { _ =>
+      val socket = new Socket()
+      pending += socket
+      try {
+        socket.connect(full.getLocalSocketAddress, 1000)
+        false
+      } catch {
+        case _: SocketTimeoutException => true
+        case _: IOException => false
+      }
+    }
+    try {
+      assume(fillBacklog(), "the kernel does not leave connections unanswered")
+      val connectTimeoutMs = 2000
+      val start = System.nanoTime()
+      val e = intercept[TTransportException] {
+        connect(full.getLocalPort, "127.0.0.1", connectTimeoutMs = connectTimeoutMs)
+      }
+      val elapsedMs = (System.nanoTime() - start) / 1000000
+      assert(e.getType === TTransportException.NOT_OPEN)
+      assert(e.getCause.isInstanceOf[SocketTimeoutException])
+      assert(e.getMessage.contains("Could not connect to engine"))
+      assert(elapsedMs < 2 * connectTimeoutMs)
+    } finally {
+      pending.foreach(_.close())
+      full.close()
+    }
+  }
+
   test("a closed port keeps the 'Connection refused' cause") {
     val port = {
       val s = new ServerSocket(0, 50, InetAddress.getLoopbackAddress)
@@ -394,7 +427,7 @@ class EngineSslUtilsSuite extends KyuubiFunSuite {
   }
 
   test("describe handshake failures") {
-    val ctx = new EngineSslClientContext(clientContext.trustManagers, None, "/path/ts.p12")
+    val ctx = new EngineSslClientContext(clientContext.trustManagers, "/path/ts.p12")
     def describe(e: Throwable): String =
       EngineSslUtils.describeHandshakeFailure(e, "engine-host", 1234, ctx, 15000)
 
