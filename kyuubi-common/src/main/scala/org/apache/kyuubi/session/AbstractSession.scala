@@ -54,8 +54,11 @@ abstract class AbstractSession(
 
   @volatile private var _closed: Boolean = false
 
-  override def getNoOperationTime: Long = {
-    if (lastIdleTime > 0) System.currentTimeMillis() - _lastIdleTime else 0
+  override def getNoOperationTime: Long = synchronized {
+    // Guarded read: two plain reads can see a stale positive value then a zeroed one and
+    // report a busy session as idle since creation.
+    val idle = _lastIdleTime
+    if (idle > 0) System.currentTimeMillis() - idle else 0
   }
 
   override val sessionIdleTimeoutThreshold: Long = sessionManager.getConf.get(SESSION_IDLE_TIMEOUT)
@@ -66,6 +69,9 @@ abstract class AbstractSession(
 
   final private val opHandleSet = ConcurrentHashMap.newKeySet[OperationHandle]()
 
+  // External holds (e.g. open Spark Connect streams), guarded by the session monitor.
+  final private var _externalHolds: Int = 0
+
   private def acquire(userAccess: Boolean): Unit = synchronized {
     if (userAccess) {
       _lastAccessTime = System.currentTimeMillis
@@ -73,11 +79,11 @@ abstract class AbstractSession(
     _lastIdleTime = 0
   }
 
-  private def release(userAccess: Boolean): Unit = {
+  private def release(userAccess: Boolean): Unit = synchronized {
     if (userAccess) {
       _lastAccessTime = System.currentTimeMillis
     }
-    if (opHandleSet.isEmpty) {
+    if (_externalHolds == 0 && opHandleSet.isEmpty) {
       _lastIdleTime = System.currentTimeMillis
     }
   }
@@ -86,6 +92,32 @@ abstract class AbstractSession(
     acquire(userAccess)
     try f
     finally release(userAccess)
+  }
+
+  /**
+   * Marks the session as recently accessed without creating an operation, for frontends
+   * whose requests do not map to operations (e.g. the Spark Connect proxy). Unlike
+   * acquire/release this leaves _lastIdleTime alone.
+   */
+  private[kyuubi] def touchAccess(): Unit = synchronized {
+    _lastAccessTime = System.currentTimeMillis
+  }
+
+  /**
+   * Holds the session against the idle-timeout checker while external activity such as an
+   * open Spark Connect stream is in progress. Holds nest and pair with [[releaseAccess]].
+   */
+  private[kyuubi] def acquireAccess(): Unit = synchronized {
+    _externalHolds += 1
+    acquire(userAccess = true)
+  }
+
+  /** Pairs [[acquireAccess]] by decrementing the hold count. */
+  private[kyuubi] def releaseAccess(): Unit = synchronized {
+    if (_externalHolds > 0) {
+      _externalHolds -= 1
+    }
+    release(userAccess = true)
   }
 
   override def close(): Unit = withAcquireRelease() {

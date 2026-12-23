@@ -296,6 +296,18 @@ object KyuubiConf {
     kyuubiConfEntries.values()
   }
 
+  /**
+   * The registered config key equal to `key` ignoring case, or `key` itself. Used where keys
+   * arrive lower-cased, e.g. as gRPC/HTTP2 header names.
+   */
+  def canonicalKey(key: String): String = {
+    if (kyuubiConfEntries.containsKey(key)) {
+      key
+    } else {
+      kyuubiConfEntries.keySet().asScala.find(_.equalsIgnoreCase(key)).getOrElse(key)
+    }
+  }
+
   private[config] def containsConfigEntry(entry: ConfigEntry[_]): Boolean = {
     getConfigEntry(entry.key) == entry
   }
@@ -413,6 +425,16 @@ object KyuubiConf {
       .timeConf
       .checkValue(_ >= Duration.ofSeconds(3).toMillis, "Minimum 3 seconds")
       .createWithDefault(Duration.ofHours(6).toMillis)
+
+  val CREDENTIALS_PUSH_POOL_SIZE: ConfigEntry[Int] =
+    buildConf("kyuubi.credentials.push.pool.size")
+      .serverOnly
+      .doc("Maximum concurrent credential pushes for Spark Connect sessions. " +
+        "Pushes beyond the cap are retried on the next check interval")
+      .version("1.11.1")
+      .intConf
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefault(4)
 
   val CREDENTIALS_HADOOP_FS_ENABLED: ConfigEntry[Boolean] =
     buildConf("kyuubi.credentials.hadoopfs.enabled")
@@ -701,6 +723,57 @@ object KyuubiConf {
       .version("1.11.1")
       .booleanConf
       .createWithDefault(false)
+
+  val FRONTEND_REST_SSL_ENABLED: ConfigEntry[Boolean] =
+    buildConf("kyuubi.frontend.rest.ssl.enabled")
+      .serverOnly
+      .doc("Set this to true for using SSL encryption in the RESTful frontend service, " +
+        "which serves both the REST API and the Web UI. The keystore is configured by " +
+        "kyuubi.frontend.rest.ssl.keystore.path and kyuubi.frontend.rest.ssl.keystore.password, " +
+        "the keystore type and algorithm are taken from kyuubi.frontend.ssl.keystore.type and " +
+        "kyuubi.frontend.ssl.keystore.algorithm.")
+      .version("1.11.1")
+      .booleanConf
+      .createWithDefault(false)
+
+  val FRONTEND_REST_SSL_KEYSTORE_PATH: OptionalConfigEntry[String] =
+    buildConf("kyuubi.frontend.rest.ssl.keystore.path")
+      .serverOnly
+      .doc("SSL certificate keystore location for the RESTful frontend service. " +
+        "Falls back to kyuubi.frontend.ssl.keystore.path when not set.")
+      .version("1.11.1")
+      .withAlternative("kyuubi.frontend.ssl.keystore.path")
+      .stringConf
+      .createOptional
+
+  val FRONTEND_REST_SSL_KEYSTORE_PASSWORD: OptionalConfigEntry[String] =
+    buildConf("kyuubi.frontend.rest.ssl.keystore.password")
+      .serverOnly
+      .doc("SSL certificate keystore password for the RESTful frontend service. " +
+        "Falls back to kyuubi.frontend.ssl.keystore.password when not set.")
+      .version("1.11.1")
+      .stringConf
+      .createOptional
+
+  val FRONTEND_REST_SSL_DISALLOWED_PROTOCOLS: ConfigEntry[Set[String]] =
+    buildConf("kyuubi.frontend.rest.ssl.disallowed.protocols")
+      .serverOnly
+      .doc("SSL versions to disallow for the RESTful frontend service, in addition to " +
+        "the ones disabled by Jetty by default.")
+      .version("1.11.1")
+      .stringConf
+      .toSet()
+      .createWithDefault(Set("SSLv2", "SSLv3"))
+
+  val FRONTEND_REST_SSL_EXCLUDE_CIPHER_SUITES: ConfigEntry[Seq[String]] =
+    buildConf("kyuubi.frontend.rest.ssl.exclude.ciphersuites")
+      .serverOnly
+      .doc("A comma-separated list of SSL cipher suite names or regular expressions to exclude " +
+        "for the RESTful frontend service, in addition to the ones excluded by Jetty by default.")
+      .version("1.11.1")
+      .stringConf
+      .toSequence()
+      .createWithDefault(Nil)
 
   val FRONTEND_WORKER_KEEPALIVE_TIME: ConfigEntry[Long] =
     buildConf("kyuubi.frontend.worker.keepalive.time")
@@ -1351,6 +1424,18 @@ object KyuubiConf {
       .checkValue(_ > 0, "must be positive")
       .createWithDefault(1000)
 
+  val FRONTEND_FLIGHT_SQL_RESULT_IDLE_TIMEOUT: ConfigEntry[Long] =
+    buildConf("kyuubi.frontend.flight.sql.result.idle.timeout")
+      .doc("How long the result of an executed Arrow Flight SQL query waits for the client " +
+        "to fetch it (DoGet). A result that is not fetched in time is released together with " +
+        "its engine session and operation, e.g. when the client exits between GetFlightInfo " +
+        "and DoGet. Results that are being streamed are not affected.")
+      .version("1.11.1")
+      .serverOnly
+      .timeConf
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefaultString("PT10M")
+
   val FRONTEND_FLIGHT_SQL_TOKEN_TTL: ConfigEntry[Long] =
     buildConf("kyuubi.frontend.flight.sql.token.ttl")
       .doc("Lifetime of Arrow Flight SQL bearer tokens issued after Basic or " +
@@ -1877,6 +1962,18 @@ object KyuubiConf {
       .booleanConf
       .createWithDefault(false)
 
+  val ENGINE_KEEPALIVE_ENABLED: ConfigEntry[Boolean] =
+    buildConf("kyuubi.session.engine.keepalive.enabled")
+      .serverOnly
+      .doc("Whether the Spark Connect session manager pings the engine session through its " +
+        "Thrift client, so it survives its own idle timeout under Connect traffic. Disabling " +
+        "this makes an active Connect session lose its engine session after " +
+        "kyuubi.session.idle.timeout, and the engine itself stops once " +
+        "kyuubi.session.engine.idle.timeout expires with no sessions left.")
+      .version("1.11.1")
+      .booleanConf
+      .createWithDefault(true)
+
   val ENGINE_ALIVE_PROBE_INTERVAL: ConfigEntry[Long] =
     buildConf("kyuubi.session.engine.alive.probe.interval")
       .doc("The interval for engine alive probe.")
@@ -2130,6 +2227,35 @@ object KyuubiConf {
       .version("1.10.0")
       .timeConf
       .createWithDefault(Duration.ofSeconds(3).toMillis)
+
+  val BATCH_INTERNAL_REST_CLIENT_SSL_TRUSTSTORE_PATH: OptionalConfigEntry[String] =
+    buildConf("kyuubi.batch.internal.rest.client.ssl.truststore.path")
+      .serverOnly
+      .doc("The truststore used by the internal rest client to verify the certificate and " +
+        "the host name of other Kyuubi instances, when batch requests are redirected across " +
+        "Kyuubi instances over https. If it is not set, all the certificates are trusted.")
+      .version("1.11.1")
+      .stringConf
+      .createOptional
+
+  val BATCH_INTERNAL_REST_CLIENT_SSL_TRUSTSTORE_PASSWORD: OptionalConfigEntry[String] =
+    buildConf("kyuubi.batch.internal.rest.client.ssl.truststore.password")
+      .serverOnly
+      .doc("The password of the truststore set by " +
+        "kyuubi.batch.internal.rest.client.ssl.truststore.path.")
+      .version("1.11.1")
+      .stringConf
+      .createOptional
+
+  val BATCH_INTERNAL_REST_CLIENT_SSL_TRUSTSTORE_TYPE: OptionalConfigEntry[String] =
+    buildConf("kyuubi.batch.internal.rest.client.ssl.truststore.type")
+      .serverOnly
+      .doc("The type of the truststore set by " +
+        "kyuubi.batch.internal.rest.client.ssl.truststore.path. " +
+        "If it is not set, the JVM default keystore type is used.")
+      .version("1.11.1")
+      .stringConf
+      .createOptional
 
   val BATCH_CHECK_INTERVAL: ConfigEntry[Long] =
     buildConf("kyuubi.batch.check.interval")
@@ -3714,6 +3840,44 @@ object KyuubiConf {
       .version("1.6.0")
       .stringConf
       .createOptional
+
+  val ENGINE_JDBC_IMPALA_IMPERSONATION_ENABLED: ConfigEntry[Boolean] =
+    buildConf("kyuubi.engine.jdbc.impala.impersonation.enabled")
+      .doc("Whether the Impala JDBC connection provider runs each session as the Kyuubi " +
+        "session user via Impala delegation (`impala.doas.user`). The JDBC engine connects " +
+        "to Impala with its own credentials (e.g. the Kyuubi keytab), so Impala must allow " +
+        "that user to delegate, e.g. `--authorized_proxy_user_config=kyuubi=*` on impalad. " +
+        "Only the server configuration (defaults, engine profiles) sets it; client session " +
+        "values are ignored.")
+      .version("1.11.1")
+      .booleanConf
+      .createWithDefault(false)
+
+  val ENGINE_JDBC_STARROCKS_IMPERSONATION_ENABLED: ConfigEntry[Boolean] =
+    buildConf("kyuubi.engine.jdbc.starrocks.impersonation.enabled")
+      .doc("Whether the StarRocks JDBC connection provider runs each session as the Kyuubi " +
+        "session user via `EXECUTE AS '<user>'@'%' WITH NO REVERT`. The JDBC engine connects " +
+        "to StarRocks with its own credentials, so StarRocks must allow that user to " +
+        "delegate, e.g. `GRANT IMPERSONATE ON USER 'alice'@'%' TO USER 'kyuubi'@'%'`. Only " +
+        "the short session user name is accepted; the switch runs before any session " +
+        "statement and a connection that did not complete it is closed. Only the server " +
+        "configuration (defaults, engine profiles) sets it: client-provided values are " +
+        "ignored regardless of how the JDBC engine type is resolved.")
+      .version("1.11.1")
+      .booleanConf
+      .createWithDefault(false)
+
+  val ENGINE_JDBC_METADATA_OPERATION_TIMEOUT: ConfigEntry[Long] =
+    buildConf("kyuubi.engine.jdbc.metadata.operation.timeout")
+      .doc("Maximum time of a metadata request (GetSchemas, GetTables, GetColumns, ...) that " +
+        "the JDBC engine assembles from several backend statements, e.g. SHOW and DESCRIBE " +
+        "for Impala. A request still running after it fails, e.g. GetColumns over all " +
+        "tables of a large metastore. It is checked before each backend statement; " +
+        "0 means no limit.")
+      .version("1.11.1")
+      .timeConf
+      .checkValue(_ >= 0, "must be 0 or positive")
+      .createWithDefaultString("PT5M")
 
   val ENGINE_JDBC_INITIALIZE_SQL: ConfigEntry[Seq[String]] =
     buildConf("kyuubi.engine.jdbc.initialize.sql")

@@ -27,6 +27,7 @@ build/build-python-package
 ...
 Successfully built kyuubi_spark_connect-1.0.0-py3-none-any.whl
 ```
+
 These package (wheel) should be installed to /opt/pyspark3-python/lib or other directory with python libraries.
 
 Then define `PYTHONPATH` if you run python code non-interactively:
@@ -171,6 +172,12 @@ spark = KyuubiSessionBuilder(f"sc://{HOST}:{PORT}/;use_ssl=true", auth="ldap",
 
 spark.sql("SELECT current_user()").show()
 ```
+
+### Session credentials and idle timeout
+
+For active Spark Connect sessions, Kyuubi automatically sends refreshed Hadoop delegation tokens to the engine when they are available.
+By default, Kyuubi pings the engine to keep its session alive (`kyuubi.session.engine.keepalive.enabled`).
+A Kyuubi session with no client requests, running RPCs or open streams can still close after `kyuubi.session.idle.timeout`.
 
 ## Build kyuubi
 

@@ -67,6 +67,24 @@ object ThreadUtils extends Logging {
     Executors.newCachedThreadPool(threadFactory).asInstanceOf[ThreadPoolExecutor]
   }
 
+  /**
+   * A cached pool that never keeps more than `maximumPoolSize` threads: submissions beyond
+   * the cap are rejected with `RejectedExecutionException` instead of queueing behind
+   * threads that may be stuck.
+   */
+  def newDaemonCachedThreadPool(prefix: String, maximumPoolSize: Int): ThreadPoolExecutor = {
+    val threadFactory = new NamedThreadFactory(prefix, daemon = true)
+    val executor = new ThreadPoolExecutor(
+      0,
+      maximumPoolSize,
+      60L,
+      TimeUnit.SECONDS,
+      new SynchronousQueue[Runnable](),
+      threadFactory)
+    executor.allowCoreThreadTimeOut(true)
+    executor
+  }
+
   def newDaemonScheduledThreadPool(
       poolSize: Int,
       keepAliveSec: Long,

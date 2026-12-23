@@ -44,6 +44,9 @@ public class JdbcConnectionParams {
   public static final String AUTH_SIMPLE = "noSasl";
   public static final String AUTH_USER = "user";
   public static final String AUTH_PRINCIPAL = "principal";
+  // Impala delegation: the connected (service) user runs the session as this user. Impala only
+  // reads it as a raw OpenSession configuration key, not as set:hiveconf:.
+  public static final String IMPALA_DOAS_USER = "impala.doas.user";
   // kyuubiServerPrincipal is alias to principal. And principal will take precedence
   // over kyuubiServerPrincipal when both are set.
   public static final String AUTH_KYUUBI_SERVER_PRINCIPAL = "kyuubiServerPrincipal";
@@ -80,6 +83,8 @@ public class JdbcConnectionParams {
   static final String SERVICE_DISCOVERY_MODE_NONE = "none";
   // Use ZooKeeper for indirection while using dynamic service discovery
   static final String SERVICE_DISCOVERY_MODE_ZOOKEEPER = "zooKeeper";
+  // The URL lists every server (host1:port1,host2:port2); the driver picks one and fails over
+  static final String SERVICE_DISCOVERY_MODE_LIST = "list";
   static final String ZOOKEEPER_NAMESPACE = "zooKeeperNamespace";
   static final String SERVER_SELECT_STRATEGY = "serverSelectStrategy";
   // Default namespace value on ZooKeeper.
@@ -140,6 +145,9 @@ public class JdbcConnectionParams {
   private String suppliedURLAuthority;
   private String zooKeeperEnsemble = null;
   private String currentHostZnodePath;
+  // list discovery: the server in use, and the servers that failed
+  private String currentAddress;
+  private final List<String> rejectedAddresses = new ArrayList<>();
   private final List<String> rejectedHostZnodePaths = new ArrayList<>();
 
   public JdbcConnectionParams() {}
@@ -156,6 +164,8 @@ public class JdbcConnectionParams {
     this.suppliedURLAuthority = params.suppliedURLAuthority;
     this.zooKeeperEnsemble = params.zooKeeperEnsemble;
     this.currentHostZnodePath = params.currentHostZnodePath;
+    this.currentAddress = params.currentAddress;
+    this.rejectedAddresses.addAll(params.rejectedAddresses);
     this.rejectedHostZnodePaths.addAll(params.rejectedHostZnodePaths);
   }
 
@@ -201,6 +211,18 @@ public class JdbcConnectionParams {
 
   public List<String> getRejectedHostZnodePaths() {
     return rejectedHostZnodePaths;
+  }
+
+  public String getCurrentAddress() {
+    return currentAddress;
+  }
+
+  public List<String> getRejectedAddresses() {
+    return rejectedAddresses;
+  }
+
+  public void setCurrentAddress(String currentAddress) {
+    this.currentAddress = currentAddress;
   }
 
   public String getCurrentHostZnodePath() {

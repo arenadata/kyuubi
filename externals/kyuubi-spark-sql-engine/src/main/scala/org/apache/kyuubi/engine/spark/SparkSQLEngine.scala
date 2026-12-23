@@ -76,7 +76,9 @@ case class SparkSQLEngine(spark: SparkSession) extends Serverable("SparkSQLEngin
   }
 
   override def start(): Unit = {
-    super.start()
+    // Start the Spark Connect server before the frontends go live, so the OpenSession
+    // response always carries the Connect URL and the first session cannot race this
+    // startup.
     if (conf.isSparkConnectEnabled) {
       // Don't rely on the Thrift frontend to init this as a side effect.
       if (conf.get(ENGINE_SECURITY_ENABLED)) {
@@ -87,6 +89,7 @@ case class SparkSQLEngine(spark: SparkSession) extends Serverable("SparkSQLEngin
       _connectUrl = Some(s"$host:$port")
       info(s"SparkConnect server started at ${_connectUrl.get}")
     }
+    super.start()
     // Start engine self-terminating checker after all services are ready and it can be reached by
     // all servers in engine spaces.
     backendService.sessionManager.startTerminatingChecker(() => {

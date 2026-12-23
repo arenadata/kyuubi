@@ -15,6 +15,8 @@
   limitations under the License.
 */}}
 
+{{- /* refuses REST and other frontends that would need the metadata store */}}
+{{- $_ := include "kyuubi.frontend.protocols" . }}
 {{- range $name, $frontend := .Values.server }}
 {{- if $frontend.enabled }}
 apiVersion: v1
@@ -23,6 +25,9 @@ metadata:
   name: {{ $.Release.Name }}-{{ $name | kebabcase }}
   labels:
     {{- include "kyuubi.labels" $ | nindent 4 }}
+    {{- with $frontend.service.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
   {{- with $frontend.service.annotations }}
   annotations: {{- toYaml . | nindent 4 }}
   {{- end }}

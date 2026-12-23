@@ -27,7 +27,7 @@
 
     <groupId>org.apache.kyuubi</groupId>
     <artifactId>kyuubi-parent</artifactId>
-    <version>1.11.1.2-4.4.0-0</version>
+    <version>1.11.1.3-4.5.0-2</version>
     <packaging>pom</packaging>
 
     <name>Kyuubi Project Parent</name>
@@ -54,6 +54,7 @@
     <modules>
         <module>dev/kyuubi-codecov</module>
         <module>extensions/server/kyuubi-server-plugin</module>
+        <module>extensions/server/kyuubi-kubernetes-plugin</module>
         <module>extensions/flink/kyuubi-flink-token-provider</module>
         <module>extensions/spark/kyuubi-extension-spark-jdbc-dialect</module>
         <module>extensions/spark/kyuubi-spark-authz</module>
@@ -150,19 +151,19 @@
         <failsafe.verion>3.3.2</failsafe.verion>
         <fb303.version>0.9.3</fb303.version>
         <flexmark.version>0.62.2</flexmark.version>
-        <flink.version>1.20.3</flink.version>
-        <flink.archive.name>flink-${flink.version}-bin-scala_2.12.tgz</flink.archive.name>
-        <flink.archive.mirror>${apache.archive.dist}/flink/flink-${flink.version}</flink.archive.mirror>
+        <flink.version>1.20.4.3-4.5.0-1</flink.version>
+        <flink.archive.name>flink-${flink.version}-bin.tgz</flink.archive.name>
+        <flink.archive.mirror>https://github.com/arenadata/flink/releases/download/v${flink.version}</flink.archive.mirror>
         <flink.archive.query>?action=download</flink.archive.query>
         <flink.archive.download.skip>false</flink.archive.download.skip>
         <google.jsr305.version>3.0.2</google.jsr305.version>
         <grpc.version>1.76.2</grpc.version>
-        <guava.version>33.5.0-jre</guava.version>
+        <guava.version>33.7.2-jre</guava.version>
         <guava.failureaccess.version>1.0.3</guava.failureaccess.version>
-        <hadoop.version>3.4.3.2-4.4.0-1</hadoop.version>
+        <hadoop.version>3.4.3.3-4.5.0-2</hadoop.version>
         <hikaricp.version>4.0.3</hikaricp.version>
         <fliptables.verion>1.1.1</fliptables.verion>
-        <hive.version>4.3.0.2-4.4.0-0</hive.version>
+        <hive.version>4.3.0.3-4.5.0-2</hive.version>
         <hive.archive.name>apache-hive-${hive.version}-bin.tar.gz</hive.archive.name>
         <hive.archive.mirror>${github.archive.dist}/hive/releases/download/v${hive.version}</hive.archive.mirror>
         <hive.archive.query>?action=download</hive.archive.query>
@@ -171,9 +172,9 @@
         <httpcore.version>4.4.16</httpcore.version>
         <hudi.version>1.0.1</hudi.version>
         <hudi.artifact>hudi-spark${spark.binary.version}-bundle_${scala.binary.version}</hudi.artifact>
-        <iceberg.version>1.10.1.1-4.3.0-3</iceberg.version>
+        <iceberg.version>1.10.1.3-4.5.0-2</iceberg.version>
         <iceberg.artifact>iceberg-spark-runtime-${spark.binary.version}_${scala.binary.version}</iceberg.artifact>
-        <jackson.version>2.21.4</jackson.version>
+        <jackson.version>2.21.8</jackson.version>
         <javax.servlet-api.version>4.0.1</javax.servlet-api.version>
         <!-- 6.0.0 requires JDK 11 -->
         <jakarta.servlet-api.version>5.0.0</jakarta.servlet-api.version>
@@ -188,7 +189,7 @@
         <!-- 6.14.0 requires Jackson 2.19.0+
              https://github.com/fabric8io/kubernetes-client/releases/tag/v6.14.0 -->
         <kubernetes-client.version>6.14.0</kubernetes-client.version>
-        <kyuubi-relocated.version>0.6.0.1-4.4.0-0</kyuubi-relocated.version>
+        <kyuubi-relocated.version>0.6.0.2-4.5.0-3</kyuubi-relocated.version>
         <kyuubi-relocated-zookeeper.artifacts>kyuubi-relocated-zookeeper-39</kyuubi-relocated-zookeeper.artifacts>
         <ldapsdk.version>6.0.5</ldapsdk.version>
         <log4j.version>2.25.3</log4j.version>
@@ -212,14 +213,14 @@
         <slf4j.version>1.7.36</slf4j.version>
         <clickhouse-java.version>0.6.5</clickhouse-java.version>
         <snakeyaml.version>2.2</snakeyaml.version>
-        <hbase.version>2.5.12-hadoop3</hbase.version>
+        <hbase.version>2.6.5.3-4.5.0-1</hbase.version>
         <hbase.deps.scope>provided</hbase.deps.scope>
         <feign.version>13.5</feign.version>
         <!--
           DO NOT forget to change the following properties when change the minor version of Spark:
           `delta.version`, `delta.artifact`, `maven.plugin.scalatest.exclude.tags`
           -->
-        <spark.version>3.5.4.5-4.4.0-1</spark.version>
+        <spark.version>3.5.4.6-4.5.0-2</spark.version>
         <spark.binary.version>3.5</spark.binary.version>
         <!--
           Spark version marker embedded in the artifactId of the Spark-specific extensions.
@@ -238,8 +239,8 @@
         <testcontainers-scala.version>0.44.1</testcontainers-scala.version>
         <!-- https://github.com/ThreeTen/threeten-extra/issues/226 -->
         <threeten.version>1.7.0</threeten.version>
-        <!-- trino-client involves kotlin runtime dependencies since 412 because of upgrading okhttp -->
-        <trino.client.version>411</trino.client.version>
+        <!-- The Trino engine and server assemblies align their OkHttp dependencies separately. -->
+        <trino.client.version>481.3-4.5.0-2</trino.client.version>
         <trino.tpcds.version>1.4</trino.tpcds.version>
         <trino.tpch.version>1.1</trino.tpch.version>
         <vertx.version>4.5.3</vertx.version>
@@ -1318,6 +1319,21 @@
             <url>https://repo.maven.apache.org/maven2</url>
         </repository>
 
+        <!-- Repository hosting the io.trino rebuilds used by the distribution
+             (trino-client/jdbc 481.3-4.5.0-x among them). Kept after central:
+             it only hosts these rebuilds, everything else must keep resolving
+             from the mirrors above. -->
+        <repository>
+            <releases>
+                <enabled>true</enabled>
+            </releases>
+            <snapshots>
+                <enabled>false</enabled>
+            </snapshots>
+            <id>arenadata-public-path</id>
+            <url>https://maven.arenadata.io/public</url>
+        </repository>
+
         <repository>
             <releases>
                 <enabled>true</enabled>
@@ -2096,7 +2112,7 @@
                 <module>extensions/spark/kyuubi-spark-connector-hive</module>
             </modules>
             <properties>
-                <spark.version>3.5.4.5-4.4.0-1</spark.version>
+                <spark.version>3.5.4.6-4.5.0-2</spark.version>
                 <spark.binary.version>3.5</spark.binary.version>
                 <delta.version>3.3.1</delta.version>
                 <spark.archive.mirror>https://github.com/arenadata/spark/releases/download/v${spark.version}</spark.archive.mirror>
@@ -2162,9 +2178,11 @@
                 <module>extensions/spark/kyuubi-spark-connector-hive</module>
             </modules>
             <properties>
+                <scala.binary.version>2.13</scala.binary.version>
+                <scala.version>2.13.18</scala.version>
                 <maven.compiler.release>17</maven.compiler.release>
                 <enforcer.maxJdkVersion>17</enforcer.maxJdkVersion>
-                <spark.version>4.2.0.2-4.4.0-1</spark.version>
+                <spark.version>4.2.0.3-4.5.0-2</spark.version>
                 <!-- Spark 4.2 bundles Jetty 12 (Jakarta EE10), which needs ServletConnection
                      (added in Servlet 6.0); the default 5.0.0 lacks it, causing
                      NoClassDefFoundError at runtime for any embedded Spark UI handler. -->
@@ -2215,6 +2233,8 @@
             <id>flink-1.17</id>
             <properties>
                 <flink.version>1.17.2</flink.version>
+                <flink.archive.name>flink-${flink.version}-bin-scala_2.12.tgz</flink.archive.name>
+                <flink.archive.mirror>${apache.archive.dist}/flink/flink-${flink.version}</flink.archive.mirror>
             </properties>
         </profile>
 
@@ -2222,6 +2242,8 @@
             <id>flink-1.18</id>
             <properties>
                 <flink.version>1.18.1</flink.version>
+                <flink.archive.name>flink-${flink.version}-bin-scala_2.12.tgz</flink.archive.name>
+                <flink.archive.mirror>${apache.archive.dist}/flink/flink-${flink.version}</flink.archive.mirror>
             </properties>
         </profile>
 
@@ -2229,13 +2251,15 @@
             <id>flink-1.19</id>
             <properties>
                 <flink.version>1.19.3</flink.version>
+                <flink.archive.name>flink-${flink.version}-bin-scala_2.12.tgz</flink.archive.name>
+                <flink.archive.mirror>${apache.archive.dist}/flink/flink-${flink.version}</flink.archive.mirror>
             </properties>
         </profile>
 
         <profile>
             <id>flink-1.20</id>
             <properties>
-                <flink.version>1.20.3</flink.version>
+                <flink.version>1.20.4.3-4.5.0-1</flink.version>
             </properties>
         </profile>
 

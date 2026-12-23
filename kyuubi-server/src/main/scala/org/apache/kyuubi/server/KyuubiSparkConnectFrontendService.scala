@@ -21,20 +21,21 @@ import java.io.FileInputStream
 import java.net.InetSocketAddress
 import java.security.KeyStore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManagerFactory
 
 import scala.util.control.NonFatal
 
 import io.grpc.{Server, ServerInterceptors, Status}
 import io.grpc.netty.{GrpcSslContexts, NettyServerBuilder}
-import io.grpc.stub.StreamObserver
+import io.grpc.stub.{ServerCallStreamObserver, StreamObserver}
 import io.netty.handler.ssl.SslContextBuilder
 
 import org.apache.kyuubi.config.KyuubiConf
 import org.apache.kyuubi.config.KyuubiConf._
 import org.apache.kyuubi.engine.ShareLevel
 import org.apache.kyuubi.ha.client.{ServiceDiscovery, SparkConnectServiceDiscovery}
-import org.apache.kyuubi.server.grpc.{BasicCredentialHandler, JdbcTokenStore, KerberosCredentialHandler, SparkConnectAuthInterceptor, SparkConnectAuthServiceImpl, SparkConnectCredentialHandler, SparkConnectKerberosValidator, SparkConnectRawHeaderContext, SparkConnectSessionManager, SparkConnectTokenStore}
+import org.apache.kyuubi.server.grpc.{BasicCredentialHandler, JdbcTokenStore, KerberosCredentialHandler, SessionStreamHold, SparkConnectAuthInterceptor, SparkConnectAuthServiceImpl, SparkConnectCredentialHandler, SparkConnectKerberosValidator, SparkConnectRawHeaderContext, SparkConnectSessionManager, SparkConnectTokenStore}
 import org.apache.kyuubi.service.{AbstractFrontendService, Serverable, Service}
 import org.apache.kyuubi.service.authentication.{AuthenticationProviderFactory, AuthMethods, AuthTypes, AuthUtils, InternalSecurityAccessor}
 import org.apache.kyuubi.shaded.spark.connect.proto._
@@ -80,9 +81,12 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       withErrorHandling(responseObserver) {
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         val session = connectSessionManager.getOrOpen(request.getSessionId, user)
-        session.stub.executePlan(
-          request.toBuilder.setUserContext(userContext(user)).build(),
-          responseObserver)
+        // The response streams from the engine, so hold the backend session while it lives.
+        SessionStreamHold(session, responseObserver) { hold =>
+          session.stub.executePlan(
+            request.toBuilder.setUserContext(userContext(user)).build(),
+            hold)
+        }
       }
 
     override def analyzePlan(
@@ -91,9 +95,12 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       withErrorHandling(responseObserver) {
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         val session = connectSessionManager.getOrOpen(request.getSessionId, user)
-        session.stub.analyzePlan(
-          request.toBuilder.setUserContext(userContext(user)).build(),
-          responseObserver)
+        // Unary calls hold the session too, so a long one cannot outlive the idle timeout.
+        SessionStreamHold(session, responseObserver) { hold =>
+          session.stub.analyzePlan(
+            request.toBuilder.setUserContext(userContext(user)).build(),
+            hold)
+        }
       }
 
     override def config(
@@ -102,27 +109,58 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       withErrorHandling(responseObserver) {
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         val session = connectSessionManager.getOrOpen(request.getSessionId, user)
-        session.stub.config(
-          request.toBuilder.setUserContext(userContext(user)).build(),
-          responseObserver)
+        SessionStreamHold(session, responseObserver) { hold =>
+          session.stub.config(
+            request.toBuilder.setUserContext(userContext(user)).build(),
+            hold)
+        }
       }
 
     override def addArtifacts(
         responseObserver: StreamObserver[AddArtifactsResponse])
         : StreamObserver[AddArtifactsRequest] = {
       val user = SparkConnectAuthInterceptor.USER_KEY.get()
+      // The hold is created on the first message, so register the cancel handler up front.
+      val holdRef = new AtomicReference[SessionStreamHold[AddArtifactsResponse]]()
+      responseObserver match {
+        case serverCall: ServerCallStreamObserver[_] =>
+          serverCall.setOnCancelHandler(() =>
+            Option(holdRef.get()).foreach(_.release()))
+        case _ =>
+      }
       var upstreamObserver: StreamObserver[AddArtifactsRequest] = null
       new StreamObserver[AddArtifactsRequest] {
         override def onNext(req: AddArtifactsRequest): Unit =
           withErrorHandling(responseObserver) {
             if (upstreamObserver == null) {
               val session = connectSessionManager.getOrOpen(req.getSessionId, user)
-              upstreamObserver = session.stub.addArtifacts(responseObserver)
+              val hold = new SessionStreamHold(session, responseObserver)
+              holdRef.set(hold)
+              try {
+                upstreamObserver = session.stub.addArtifacts(hold)
+              } catch {
+                case NonFatal(e) =>
+                  hold.release()
+                  throw e
+              }
             }
-            upstreamObserver.onNext(req.toBuilder.setUserContext(userContext(user)).build())
+            // Release before propagating, otherwise the bidi stream stays half-open.
+            try {
+              upstreamObserver.onNext(req.toBuilder.setUserContext(userContext(user)).build())
+            } catch {
+              case NonFatal(e) =>
+                Option(holdRef.get()).foreach(_.release())
+                throw e
+            }
           }
-        override def onError(t: Throwable): Unit =
-          Option(upstreamObserver).foreach(_.onError(t))
+        override def onError(t: Throwable): Unit = {
+          try {
+            Option(upstreamObserver).foreach(_.onError(t))
+          } finally {
+            // Release also here to cover an engine that never answers, the release is idempotent.
+            Option(holdRef.get()).foreach(_.release())
+          }
+        }
         override def onCompleted(): Unit =
           Option(upstreamObserver).foreach(_.onCompleted())
       }
@@ -134,9 +172,11 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       withErrorHandling(responseObserver) {
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         val session = connectSessionManager.getOrOpen(request.getSessionId, user)
-        session.stub.artifactStatus(
-          request.toBuilder.setUserContext(userContext(user)).build(),
-          responseObserver)
+        SessionStreamHold(session, responseObserver) { hold =>
+          session.stub.artifactStatus(
+            request.toBuilder.setUserContext(userContext(user)).build(),
+            hold)
+        }
       }
 
     override def interrupt(
@@ -145,9 +185,11 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       withErrorHandling(responseObserver) {
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         val session = connectSessionManager.getOrOpen(request.getSessionId, user)
-        session.stub.interrupt(
-          request.toBuilder.setUserContext(userContext(user)).build(),
-          responseObserver)
+        SessionStreamHold(session, responseObserver) { hold =>
+          session.stub.interrupt(
+            request.toBuilder.setUserContext(userContext(user)).build(),
+            hold)
+        }
       }
 
     override def reattachExecute(
@@ -156,9 +198,12 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       withErrorHandling(responseObserver) {
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         val session = connectSessionManager.getOrOpen(request.getSessionId, user)
-        session.stub.reattachExecute(
-          request.toBuilder.setUserContext(userContext(user)).build(),
-          responseObserver)
+        // Same as executePlan: the reattached response is streamed from the engine.
+        SessionStreamHold(session, responseObserver) { hold =>
+          session.stub.reattachExecute(
+            request.toBuilder.setUserContext(userContext(user)).build(),
+            hold)
+        }
       }
 
     override def releaseExecute(
@@ -168,9 +213,11 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         connectSessionManager.get(request.getSessionId) match {
           case Some(session) =>
-            session.stub.releaseExecute(
-              request.toBuilder.setUserContext(userContext(user)).build(),
-              responseObserver)
+            SessionStreamHold(session, responseObserver) { hold =>
+              session.stub.releaseExecute(
+                request.toBuilder.setUserContext(userContext(user)).build(),
+                hold)
+            }
           case None =>
             // if the session doesn't exist, this will just be a noop.
             responseObserver.onNext(ReleaseExecuteResponse.newBuilder()
@@ -202,7 +249,11 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       withErrorHandling(responseObserver) {
         val user = SparkConnectAuthInterceptor.USER_KEY.get()
         val session = connectSessionManager.getOrOpen(request.getSessionId, user)
-        session.stub.fetchErrorDetails(request, responseObserver)
+        SessionStreamHold(session, responseObserver) { hold =>
+          session.stub.fetchErrorDetails(
+            request.toBuilder.setUserContext(userContext(user)).build(),
+            hold)
+        }
       }
   }
 
@@ -304,6 +355,10 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       .permitKeepAliveWithoutCalls(true)
       .permitKeepAliveTime(10, TimeUnit.SECONDS)
 
+    // Start the session manager before the gRPC server accepts requests.
+    if (connectSessionManager != null) {
+      connectSessionManager.start()
+    }
     grpcServer = builder.build().start()
     info(s"SparkConnect frontend service started at $host:${grpcServer.getPort}")
     super.start()
@@ -314,6 +369,8 @@ class KyuubiSparkConnectFrontendService(override val serverable: Serverable)
       grpcServer.shutdown()
     }
     if (connectSessionManager != null) {
+      // Stop the credential pushes and the checker before dropping the sessions.
+      connectSessionManager.stop()
       connectSessionManager.closeAll()
     }
     tokenStore.foreach(_.stop())
