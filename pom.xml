@@ -241,7 +241,7 @@
         <!-- https://github.com/ThreeTen/threeten-extra/issues/226 -->
         <threeten.version>1.7.0</threeten.version>
         <!-- The Trino engine and server assemblies align their OkHttp dependencies separately. -->
-        <trino.client.version>481</trino.client.version>
+        <trino.client.version>481.3-4.5.0-2</trino.client.version>
         <trino.tpcds.version>1.4</trino.tpcds.version>
         <trino.tpch.version>1.1</trino.tpch.version>
         <vertx.version>4.5.3</vertx.version>
@@ -1324,6 +1324,21 @@
             <id>central</id>
             <name>Maven Repository</name>
             <url>https://repo.maven.apache.org/maven2</url>
+        </repository>
+
+        <!-- Repository hosting the io.trino rebuilds used by the distribution
+             (trino-client/jdbc 481.3-4.5.0-x among them). Kept after central:
+             it only hosts these rebuilds, everything else must keep resolving
+             from the mirrors above. -->
+        <repository>
+            <releases>
+                <enabled>true</enabled>
+            </releases>
+            <snapshots>
+                <enabled>false</enabled>
+            </snapshots>
+            <id>arenadata-public-path</id>
+            <url>https://maven.arenadata.io/public</url>
         </repository>
 
         <repository>

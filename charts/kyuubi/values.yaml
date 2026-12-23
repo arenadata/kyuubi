@@ -114,6 +114,7 @@ server:
       port: "{{ .Values.server.thriftBinary.port }}"
       nodePort: ~
       annotations: {}
+      labels: {}
       # A session lives on one connection; with replicaCount > 1, balancing per connection
       # is enough. ClientIP pins a client to a server.
       # https://kubernetes.io/docs/reference/kubernetes-api/service-resources/service-v1/
@@ -133,6 +134,7 @@ server:
       port: "{{ .Values.server.thriftHttp.port }}"
       nodePort: ~
       annotations: {}
+      labels: {}
       sessionAffinity: ClientIP
       sessionAffinityConfig: {}
 
@@ -145,6 +147,7 @@ server:
       port: "{{ .Values.server.mysql.port }}"
       nodePort: ~
       annotations: {}
+      labels: {}
       sessionAffinity: ~
       sessionAffinityConfig: {}
 

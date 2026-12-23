@@ -18,7 +18,7 @@ package org.apache.kyuubi.engine.jdbc
 
 import org.apache.kyuubi.KyuubiFunSuite
 import org.apache.kyuubi.config.KyuubiConf
-import org.apache.kyuubi.config.KyuubiConf.{ENGINE_JDBC_CONNECTION_PASSWORD, ENGINE_JDBC_CONNECTION_URL, ENGINE_JDBC_EXTRA_CLASSPATH, ENGINE_JDBC_JAVA_OPTIONS, ENGINE_JDBC_MEMORY}
+import org.apache.kyuubi.config.KyuubiConf.{ENGINE_JDBC_CONNECTION_PASSWORD, ENGINE_JDBC_CONNECTION_PROPERTIES, ENGINE_JDBC_CONNECTION_URL, ENGINE_JDBC_EXTRA_CLASSPATH, ENGINE_JDBC_JAVA_OPTIONS, ENGINE_JDBC_MEMORY}
 
 class JdbcProcessBuilderSuite extends KyuubiFunSuite {
 
@@ -34,6 +34,20 @@ class JdbcProcessBuilderSuite extends KyuubiFunSuite {
     assert(command.contains("--conf kyuubi.on=off"))
     assert(command.contains(
       "--conf kyuubi.engine.jdbc.connection.password=*********(redacted)"))
+  }
+
+  test("the launch log redacts the connection URL and properties as a whole") {
+    // they may carry TLS truststore passwords, and the engine-side parameter-level masking
+    // cannot reach this server-side "Launching engine" line
+    val conf = KyuubiConf().set("kyuubi.on", "off")
+      .set(ENGINE_JDBC_CONNECTION_URL.key, "jdbc:mariadb://fe:9030/db?trustStorePassword=secret")
+      .set(ENGINE_JDBC_CONNECTION_PROPERTIES.key, "sslMode=REQUIRED,trustStorePassword=secret")
+    val command = new JdbcProcessBuilder("kyuubi", true, conf).toString
+    assert(command.contains(
+      "--conf kyuubi.engine.jdbc.connection.url=*********(redacted)"))
+    assert(command.contains(
+      "--conf kyuubi.engine.jdbc.connection.properties=*********(redacted)"))
+    assert(!command.contains("secret"))
   }
 
   test("capture error from jdbc process builder") {

@@ -28,7 +28,7 @@ import org.apache.hadoop.security.UserGroupInformation
 
 import org.apache.kyuubi.{KyuubiException, Logging, SCALA_COMPILE_VERSION, Utils}
 import org.apache.kyuubi.config.KyuubiConf
-import org.apache.kyuubi.config.KyuubiConf.{ENGINE_DEPLOY_YARN_MODE_APP_NAME, ENGINE_JDBC_CONNECTION_PASSWORD, ENGINE_JDBC_CONNECTION_URL, ENGINE_JDBC_DEPLOY_MODE, ENGINE_JDBC_EXTRA_CLASSPATH, ENGINE_JDBC_JAVA_OPTIONS, ENGINE_JDBC_MEMORY, ENGINE_KEYTAB, ENGINE_PRINCIPAL}
+import org.apache.kyuubi.config.KyuubiConf.{ENGINE_DEPLOY_YARN_MODE_APP_NAME, ENGINE_JDBC_CONNECTION_PASSWORD, ENGINE_JDBC_CONNECTION_PROPERTIES, ENGINE_JDBC_CONNECTION_URL, ENGINE_JDBC_DEPLOY_MODE, ENGINE_JDBC_EXTRA_CLASSPATH, ENGINE_JDBC_JAVA_OPTIONS, ENGINE_JDBC_MEMORY, ENGINE_KEYTAB, ENGINE_PRINCIPAL}
 import org.apache.kyuubi.config.KyuubiReservedKeys.KYUUBI_SESSION_USER_KEY
 import org.apache.kyuubi.engine.ProcBuilder
 import org.apache.kyuubi.engine.deploy.DeployMode
@@ -109,9 +109,16 @@ class JdbcProcessBuilder(
     if (commands == null) {
       super.toString
     } else {
+      // the launch command lands in the server log before any JVM of this feature runs, so
+      // the URL and the properties string must be redacted as a whole here: both may carry
+      // TLS truststore passwords (allowed connection options), and the engine-side
+      // parameter-level masking cannot reach this log line
       redactConfValues(
         Utils.redactCommandLineArgs(conf, commands),
-        Set(ENGINE_JDBC_CONNECTION_PASSWORD.key)).map {
+        Set(
+          ENGINE_JDBC_CONNECTION_PASSWORD.key,
+          ENGINE_JDBC_CONNECTION_URL.key,
+          ENGINE_JDBC_CONNECTION_PROPERTIES.key)).map {
         case arg if arg.startsWith("-") => s"\\\n\t$arg"
         case arg => arg
       }.mkString(" ")

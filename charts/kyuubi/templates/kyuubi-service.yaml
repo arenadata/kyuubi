@@ -25,6 +25,9 @@ metadata:
   name: {{ $.Release.Name }}-{{ $name | kebabcase }}
   labels:
     {{- include "kyuubi.labels" $ | nindent 4 }}
+    {{- with $frontend.service.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
   {{- with $frontend.service.annotations }}
   annotations: {{- toYaml . | nindent 4 }}
   {{- end }}

@@ -330,4 +330,44 @@ public class KubernetesClusterCatalogTest {
       }
     }
   }
+
+  @Test
+  public void aPortOutOfTheRangeCostsOnlyItsService() throws Exception {
+    create("trino", service("trino", "analytics", "TRINO", Map.of()));
+    create(
+        "hive",
+        hms(
+            "hive",
+            "broken",
+            Map.of(HiveMetastores.PORT_KEY, "99999999999"),
+            port("thrift", 9083)));
+
+    try (KubernetesClusterCatalog catalog = startCatalog(List.of("trino", "hive"))) {
+      // The rebuild survives the number that is not a port: the profile is served, the HMS is
+      // skipped, and the same Service fixed serves the cluster.
+      await("the profile was never seen", () -> catalog.byName("analytics").isPresent());
+      for (int i = 0; i < 20; i++) {
+        assertFalse(catalog.byName("analytics").get().conf().containsKey("hive.metastore.uris"));
+        Thread.sleep(50);
+      }
+      create(
+          "hive",
+          hms("hive", "broken", Map.of(HiveMetastores.PORT_KEY, "70000"), port("thrift", 9083)));
+      Thread.sleep(100);
+      assertFalse(catalog.byName("analytics").get().conf().containsKey("hive.metastore.uris"));
+      create(
+          "hive",
+          hms("hive", "broken", Map.of(HiveMetastores.PORT_KEY, "9083"), port("thrift", 9083)));
+      await(
+          "the fixed Service was never seen",
+          () ->
+              catalog
+                  .byName("analytics")
+                  .map(
+                      p ->
+                          "thrift://broken.hive.svc:9083"
+                              .equals(p.conf().get("hive.metastore.uris")))
+                  .orElse(false));
+    }
+  }
 }
