@@ -70,12 +70,6 @@ scopes Spark permissions to the release namespace.
   {{- end }}
 {{- end }}
 
-{{- define "kyuubi.sparkRules" -}}
-- apiGroups: [""]
-  resources: ["pods", "services", "configmaps"]
-  verbs: ["create", "get", "list", "watch", "patch", "update", "delete"{{ if eq . "driver" }}, "deletecollection"{{ end }}]
-{{- end }}
-
 {{/*
 Whether Prometheus metrics are served.
 */}}

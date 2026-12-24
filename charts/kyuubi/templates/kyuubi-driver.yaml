@@ -39,7 +39,16 @@ metadata:
   labels:
     {{- include "kyuubi.labels" . | nindent 4 }}
 rules:
-  {{- include "kyuubi.sparkRules" "driver" | nindent 2 }}
+  # Spark deletes executor pods, Services and ConfigMaps by label.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "watch", "patch", "delete", "deletecollection"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["deletecollection"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "deletecollection"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

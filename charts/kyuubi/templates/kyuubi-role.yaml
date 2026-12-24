@@ -26,7 +26,16 @@ metadata:
     {{- include "kyuubi.labels" $ | nindent 4 }}
 rules:
   {{- if eq $.Values.discovery.mode "zookeeper" }}
-  {{- include "kyuubi.sparkRules" "submit" | nindent 2 }}
+  # Kyuubi deletes pods by label when the driver name is unknown.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "watch", "delete", "deletecollection"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["create", "list", "watch", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "patch", "delete"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["create", "patch"]
