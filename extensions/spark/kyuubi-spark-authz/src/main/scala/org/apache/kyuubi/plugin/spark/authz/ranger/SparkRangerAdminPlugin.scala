@@ -18,11 +18,14 @@
 package org.apache.kyuubi.plugin.spark.authz.ranger
 
 import scala.collection.JavaConverters._
-import scala.collection.mutable.{ArrayBuffer, LinkedHashMap}
+import scala.collection.mutable.{ArrayBuffer, HashSet, LinkedHashMap}
 
 import org.apache.hadoop.util.ShutdownHookManager
+import org.apache.ranger.audit.provider.AuditProviderFactory
 import org.apache.ranger.plugin.policyengine.RangerAccessRequest
 import org.apache.ranger.plugin.service.RangerBasePlugin
+import org.apache.spark.SparkContext
+import org.apache.spark.scheduler.{SparkListener, SparkListenerApplicationEnd}
 import org.slf4j.LoggerFactory
 
 import org.apache.kyuubi.plugin.spark.authz.AccessControlException
@@ -60,28 +63,48 @@ object SparkRangerAdminPlugin extends RangerBasePlugin("spark", "sparkSql")
     s"ranger.plugin.$getServiceType.use.usergroups.from.userstore.enabled",
     false)
 
-  /**
-   * plugin initialization
-   * with cleanup shutdown hook registered
-   */
-  def initialize(): Unit = {
-    this.init()
-    registerCleanupShutdownHook(this)
-  }
-
-  /**
-   * register shutdown hook for plugin cleanup
-   */
-  private def registerCleanupShutdownHook(plugin: RangerBasePlugin): Unit = {
+  private val contexts = HashSet.empty[SparkContext]
+  private var ownsAuditProvider = false
+  private var auditStopped = false
+  private lazy val registerShutdownHook: Unit = {
     ShutdownHookManager.get().addShutdownHook(
       () => {
-        if (plugin != null) {
-          LOG.info(s"clean up ranger plugin, appId: ${plugin.getAppId}")
-          plugin.cleanup()
-          plugin.getAuditProviderFactory.shutdown()
-        }
+        LOG.info(s"clean up ranger plugin, appId: $getAppId")
+        try cleanup()
+        finally getAuditProviderFactory.shutdown()
       },
       Integer.MAX_VALUE)
+  }
+
+  def initialize(): Unit = synchronized {
+    val startAudit = !AuditProviderFactory.getInstance.isInitDone
+    init()
+    if (startAudit) ownsAuditProvider = true
+    registerShutdownHook
+  }
+
+  private[ranger] def registerAuditListener(sc: SparkContext): Unit = synchronized {
+    if (ownsAuditProvider && !contexts.contains(sc)) {
+      // Ranger's singleton still reports isInitDone after shutdown.
+      if (auditStopped) {
+        getAuditProviderFactory.init(getConfig.getProperties, getAppId)
+        auditStopped = false
+      }
+      sc.addSparkListener(new SparkListener {
+        override def onApplicationEnd(event: SparkListenerApplicationEnd): Unit = {
+          applicationEnded(sc)
+        }
+      })
+      contexts += sc
+    }
+  }
+
+  private def applicationEnded(sc: SparkContext): Unit = synchronized {
+    // SolrJ's ZooKeeper thread can keep the JVM alive before shutdown hooks run.
+    if (contexts.remove(sc) && contexts.isEmpty) {
+      getAuditProviderFactory.shutdown()
+      auditStopped = true
+    }
   }
 
   def getFilterExpr(req: AccessRequest): Option[String] = {
