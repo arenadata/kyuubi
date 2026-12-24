@@ -430,7 +430,9 @@ class SparkProcessBuilderSuite extends KerberizedTestHelper with MockitoSugar {
       "spark-core_2.13-3.5.4.4-4.3.0-2.jar" -> "3.5",
       "spark-core_2.13-4.0.0.jar" -> "4.0",
       "spark-core_2.13-4.1.1.jar" -> "4.1",
-      "spark-core_2.13-4.2.0.1-4.3.0-2.jar" -> "4.2").foreach { case (f, expected) =>
+      "spark-core_2.13-4.2.0.1-4.3.0-2.jar" -> "4.2",
+      "spark-core_2.13-3.5.4.6-4.6.0.jar" -> "3.5",
+      "spark-core_2.13-4.2.0.3-4.6.0.jar" -> "4.2").foreach { case (f, expected) =>
       assertResult(expected)(builder.extractSparkArtifactVersion(Seq(f)))
     }
 
@@ -472,7 +474,10 @@ class SparkProcessBuilderSuite extends KerberizedTestHelper with MockitoSugar {
     Seq(
       "spark-3.5.4.4-4.3.0-2-bin-hadoop3",
       "spark-3.5.4.4-4.3.0-0-bin-3.4.3.1-4.3.0-0",
-      "spark-4.2.0.1-4.3.0-2-bin-hadoop3").foreach { SPARK_HOME_ARENADATA =>
+      "spark-4.2.0.1-4.3.0-2-bin-hadoop3",
+      "spark-3.5.4.6-4.6.0-bin-hadoop3",
+      "spark-4.2.0.3-4.6.0-bin-hadoop3",
+      "spark-3.5.4.6-4.6.0-bin-3.4.3.4-4.6.0").foreach { SPARK_HOME_ARENADATA =>
       assertMatches(SPARK_HOME_ARENADATA, SPARK_HOME_REGEX_ARENADATA)
       assertNotMatches(SPARK_HOME_ARENADATA, SPARK3_HOME_REGEX_SCALA_212)
       assertNotMatches(SPARK_HOME_ARENADATA, SPARK3_HOME_REGEX_SCALA_213)
@@ -480,7 +485,8 @@ class SparkProcessBuilderSuite extends KerberizedTestHelper with MockitoSugar {
     }
     Seq(
       "spark-3.5.0-bin-hadoop3",
-      "spark-4.0.0-bin-hadoop3").foreach { nonArenadataHome =>
+      "spark-4.0.0-bin-hadoop3",
+      "spark-4.0.0-preview1-bin-hadoop3").foreach { nonArenadataHome =>
       assertNotMatches(nonArenadataHome, SPARK_HOME_REGEX_ARENADATA)
     }
   }

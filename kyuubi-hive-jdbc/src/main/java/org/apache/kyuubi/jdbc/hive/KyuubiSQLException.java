@@ -179,7 +179,14 @@ public class KyuubiSQLException extends SQLException {
       System.arraycopy(parent, parent.length - common, trace, trace.length - common, common);
     }
     if (details.size() > index) {
-      ex.initCause(toStackTrace(details, trace, index));
+      Throwable cause = toStackTrace(details, trace, index);
+      try {
+        ex.initCause(cause);
+      } catch (IllegalStateException e) {
+        // the message constructor of some exceptions already sets the cause to null, e.g. that
+        // of CertPathValidatorException, which the JDK reports for an expired certificate
+        ex = new RuntimeException(exceptionClass + ":" + exceptionMessage, cause);
+      }
     }
     ex.setStackTrace(trace);
     return ex;
