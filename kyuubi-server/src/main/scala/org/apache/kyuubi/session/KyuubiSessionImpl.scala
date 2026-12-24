@@ -20,7 +20,6 @@ package org.apache.kyuubi.session
 import java.util.Base64
 
 import scala.collection.JavaConverters._
-import scala.util.Try
 
 import org.apache.kyuubi.KyuubiSQLException
 import org.apache.kyuubi.client.KyuubiSyncThriftClient
@@ -257,7 +256,8 @@ class KyuubiSessionImpl(
         var shouldRetry = true
         var sslMismatchRelaunched = false
         while (attempt <= maxAttempts && shouldRetry) {
-          val (host, port) = engine.getOrCreate(discoveryClient, extraEngineLog)
+          val engineNode = engine.getOrCreateNode(discoveryClient, extraEngineLog)
+          val (host, port) = (engineNode.host, engineNode.port)
 
           def deregisterEngine(): Unit =
             try {
@@ -267,21 +267,20 @@ class KyuubiSessionImpl(
                 warn(s"Error on de-registering engine [${engine.engineSpace} $host:$port]", e)
             }
 
-          def findSslMismatch(): Option[String] =
+          val sslMismatch =
             if (EngineSslPolicy.supports(sessionConf.get(ENGINE_TYPE))) {
-              Try(engine.getServiceNode(discoveryClient, (host, port)).map(_.attributes))
-                .toOption
-                .flatMap(EngineSslPolicy.diagnoseMismatch(engineSsl, _, s"$host:$port"))
+              EngineSslPolicy.diagnoseMismatch(
+                engineSsl,
+                Some(engineNode.attributes),
+                s"$host:$port")
             } else {
               None
             }
 
           var engineClient: KyuubiSyncThriftClient = null
-          var sslMismatch: Option[String] = None
           try {
             // Checked before connecting: SASL PLAIN sends the credentials in its first message,
             // so a plaintext connection to a TLS engine would expose them before it fails.
-            sslMismatch = findSslMismatch()
             sslMismatch.foreach(msg => throw KyuubiSQLException(msg))
             val passwd =
               if (sessionManager.getConf.get(ENGINE_SECURITY_ENABLED)) {
@@ -323,7 +322,7 @@ class KyuubiSessionImpl(
               }
               shouldRetry = true
             case e: Throwable =>
-              sslMismatch.orElse(findSslMismatch()) match {
+              sslMismatch match {
                 case Some(msg) =>
                   warn(msg, e)
                   deregisterEngine()

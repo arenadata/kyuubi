@@ -3233,7 +3233,9 @@ object KyuubiConf {
     buildConf("kyuubi.engine.ssl.keystore.path")
       .doc("Engine key store on the hosts that run the Spark driver. The certificate must " +
         "match the host the engine registers in service discovery. Required when " +
-        "`kyuubi.engine.ssl.enabled` is true.")
+        "`kyuubi.engine.ssl.enabled` is true. The engine reads it as the user it runs as, so " +
+        "users who can run code in their engine can read the private key and its password. " +
+        "Engine TLS protects the traffic from the network, not from these users.")
       .version("1.11.1")
       .serverOnly
       .stringConf
@@ -3244,7 +3246,8 @@ object KyuubiConf {
       .doc("Password of the engine key store and its key. The engine reads it from a Hadoop " +
         "credential provider alias with this name, otherwise from " +
         "`spark.kyuubi.engine.ssl.keystore.password` in its spark-defaults.conf. The Kyuubi " +
-        "server never passes it to the engine.")
+        "server never passes it to the engine. Prefer the alias: in YARN cluster mode Spark " +
+        "uploads the values of spark-defaults.conf to the staging directory of the application.")
       .version("1.11.1")
       .serverOnly
       .stringConf

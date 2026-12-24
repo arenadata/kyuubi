@@ -36,14 +36,14 @@ import org.apache.kyuubi.shaded.thrift.transport.{TServerSocket, TSocket, TTrans
 
 /**
  * Key material and TLS policy of the listeners of an engine, loaded once. The Thrift and the
- * Spark Connect listener serve the same certificate with the same protocols and cipher suites.
+ * Spark Connect listener serve the same certificate. The protocols and cipher suites only apply
+ * to the Thrift listener, the Spark Connect listener keeps the gRPC defaults.
  *
  * @param keyManagerFactory initialized with the engine key store, used by Spark Connect
  * @param keyStore the key store the Thrift listener loads through Thrift
- * @param protocols the TLS protocol versions the listeners enable
+ * @param protocols the TLS protocol versions the Thrift listener enables
  * @param disallowedProtocols the configured protocols the Thrift listener disables
- * @param cipherSuites the cipher suites the listeners enable; when empty, each listener keeps the
- *                     defaults of its TLS stack
+ * @param cipherSuites the cipher suites the Thrift listener enables, the JVM defaults if empty
  */
 final class EngineSslServerMaterial private[util] (
     val keyManagerFactory: KeyManagerFactory,
