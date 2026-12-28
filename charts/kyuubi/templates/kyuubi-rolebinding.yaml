@@ -16,7 +16,7 @@
 */}}
 
 {{- if .Values.rbac.create }}
-{{- range $namespace := include "kyuubi.discovery.namespaces" . | splitList "," }}
+{{- range $namespace := include "kyuubi.discovery.kubernetes.namespaces" . | splitList "," }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:

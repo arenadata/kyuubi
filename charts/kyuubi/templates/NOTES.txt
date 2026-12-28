@@ -17,16 +17,22 @@
 
 The chart has been installed!
 
+{{- if eq .Values.discovery.mode "zookeeper" }}
+ZooKeeper discovery: {{ .Values.discovery.zookeeper.addresses }}
+{{- else }}
 {{ .Values.replicaCount }} stateless Kyuubi server(s): no ZooKeeper, no metadata store, no engines of their own.
-Engines are read from Services labelled {{ .Values.discovery.labelSelector }} in: {{ include "kyuubi.discovery.namespaces" . }}
+Engines are read from Services labelled {{ .Values.discovery.kubernetes.labelSelector }} in: {{ include "kyuubi.discovery.kubernetes.namespaces" . }}
 
+{{- end }}
 In order to check the release status, use:
   helm status {{ .Release.Name }} -n {{ .Release.Namespace }}
     or for more detailed info
   helm get all {{ .Release.Name }} -n {{ .Release.Namespace }}
 
+{{- if eq .Values.discovery.mode "kubernetes" }}
 To see which profiles the servers found:
-  kubectl get services -l {{ .Values.discovery.labelSelector }} -A
+  kubectl get services -l {{ .Values.discovery.kubernetes.labelSelector }} -A
+{{- end }}
 
 ************************
 ******* Services *******
@@ -36,9 +42,11 @@ To see which profiles the servers found:
 {{ $name | snakecase | upper }}:
 - To access {{ $.Release.Name }}-{{ $name | kebabcase }} service within the cluster, use the following URL:
     {{ $.Release.Name }}-{{ $name | kebabcase }}.{{ $.Release.Namespace }}.svc.cluster.local:{{ tpl $frontend.service.port $ }}
+{{- if ne $name "sparkConnect" }}
 - To access it from outside the cluster for debugging, run the following command:
     kubectl port-forward svc/{{ $.Release.Name }}-{{ $name | kebabcase }} {{ tpl $frontend.service.port $ }}:{{ tpl $frontend.service.port $ }} -n {{ $.Release.Namespace }}
   and use 127.0.0.1:{{ tpl $frontend.service.port $ }}
+{{- end }}
 {{- if eq $frontend.service.type "NodePort" }}
 - To access {{ $.Release.Name }}-{{ $name | kebabcase }} service from outside the cluster through configured NodePort, run the following commands:
     export NODE_PORT=$(kubectl get service {{ $.Release.Name }}-{{ $name | kebabcase }} -n {{ $.Release.Namespace }} -o jsonpath="{.spec.ports[0].nodePort}")

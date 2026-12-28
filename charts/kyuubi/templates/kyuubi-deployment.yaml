@@ -28,8 +28,11 @@ spec:
   replicas: {{ .Values.replicaCount }}
   minReadySeconds: {{ .Values.minReadySeconds }}
   revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
-  {{- with .Values.strategy }}
-  strategy: {{- toYaml . | nindent 4 }}
+  {{- if .Values.server.sparkConnect.enabled }}
+  strategy:
+    type: Recreate
+  {{- else if .Values.strategy }}
+  strategy: {{- toYaml .Values.strategy | nindent 4 }}
   {{- end }}
   template:
     metadata:
@@ -124,6 +127,10 @@ spec:
           volumeMounts:
             - name: conf
               mountPath: {{ .Values.kyuubiConf.dir }}
+            {{- if .Values.server.sparkConnect.enabled }}
+            - name: sqlite
+              mountPath: {{ .Values.server.sparkConnect.sqliteDir }}
+            {{- end }}
             - name: conf-hadoop
               mountPath: {{ .Values.hadoopConf.dir }}
             {{- with .Values.volumeMounts }}
@@ -133,6 +140,10 @@ spec:
           {{- tpl (toYaml .) $ | nindent 8 }}
         {{- end }}
       volumes:
+        {{- if .Values.server.sparkConnect.enabled }}
+        - name: sqlite
+          emptyDir: {}
+        {{- end }}
         - name: conf
           projected:
             sources:

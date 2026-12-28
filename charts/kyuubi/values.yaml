@@ -15,10 +15,10 @@
 # limitations under the License.
 #
 
-# Default values for kyuubi: a stateless Kyuubi server in a Deployment, one release per user
-# or team. The server stands on its own: no ZooKeeper, no metadata store, no engines of its own.
-# Engines are run by operators behind Services, which the servers watch; see
-# extensions/server/kyuubi-kubernetes-plugin/README.md.
+# Default values for Kyuubi, one release per user or team.
+# In Kubernetes mode, Kyuubi discovers operator-managed engines through Services.
+# See extensions/server/kyuubi-kubernetes-plugin/README.md.
+# In ZooKeeper mode, Kyuubi can launch a Spark engine when a user opens a session.
 
 # One server per release. Sessions end with the pod that holds them whatever the count, and a
 # team's load needs no sharing out: more replicas would only cost.
@@ -62,7 +62,7 @@ image:
 
 imagePullSecrets: []
 
-# ServiceAccount the servers read Services with
+# Server identity for Service discovery or Spark submission.
 serviceAccount:
   # Specifies whether a ServiceAccount should be created
   create: true
@@ -80,31 +80,51 @@ priorityClass:
   # half of system-cluster-critical by default
   value: 1000000000
 
-# Role-based access control: a Role and a RoleBinding in every namespace of
-# discovery.namespaces, granting get/list/watch on Services. Nothing else is needed.
+# Kubernetes discovery reads Services in watched namespaces.
+# ZooKeeper mode creates submit and driver roles in the release namespace.
+# With serviceAccount.create=false, supply an existing server account name
+# and provision <release>-driver separately.
 rbac:
   # Specifies whether RBAC resources should be created
   create: true
   # Rules added to every Role
   extraRules: []
 
-# Where engines and clusters are declared: Services labelled with discovery.labelSelector,
-# whose value is the engine type (or HMS for a Hive Metastore), annotated under
-# discovery.annotationPrefix. A port named `kyuubi` (or what the `<prefix>port-name`
+# `discovery.mode` selects the discovery strategy. In kubernetes mode, engines and clusters
+# are declared by Services labelled with discovery.kubernetes.labelSelector, whose value is
+# the engine type (or HMS for a Hive Metastore), annotated under
+# discovery.kubernetes.annotationPrefix. A port named `kyuubi` (or what the `<prefix>port-name`
 # annotation says) is the engine.
 discovery:
-  # Namespaces to watch; the release's own when empty
-  namespaces: []
-  labelSelector: app.apache.org/discovery
-  annotationPrefix: kyuubi.apache.org/
+  mode: kubernetes
+  zookeeper:
+    addresses: ""
+  # Read by the Kubernetes discovery plugin only; unused in zookeeper mode.
+  kubernetes:
+    # Namespaces to watch; the release's own when empty
+    namespaces: []
+    labelSelector: app.apache.org/discovery
+    annotationPrefix: kyuubi.apache.org/
 
 engine:
   # Engines run by operators are shared by everyone who may use their profile.
   # CONNECTION is always refused: its engine space names a connection, not a profile.
   shareLevel: SERVER
 
-# Frontends. REST and Spark Connect are not offered: either brings back the metadata store.
+# Frontends. REST is not supported.
 server:
+  # Spark Connect requires ZooKeeper discovery and a single replica.
+  # It uses a local SQLite metadata store.
+  sparkConnect:
+    enabled: false
+    port: 15002
+    sqliteDir: /var/lib/kyuubi
+    service:
+      type: ClusterIP
+      port: "{{ .Values.server.sparkConnect.port }}"
+      nodePort: ~
+      annotations: {}
+      labels: {}
   # Thrift Binary protocol (HiveServer2 compatible)
   thriftBinary:
     enabled: true
