@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.connect
 
+import javax.net.ssl.KeyManagerFactory
+
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connect.service.SparkConnectService
 
@@ -28,10 +30,14 @@ import org.apache.spark.sql.connect.service.SparkConnectService
 object SparkConnectServerHelper {
 
   /**
-   * Starts the Spark Connect gRPC server and returns the bound port.
+   * Starts the Spark Connect gRPC server and returns the bound port. The server accepts only TLS
+   * connections if a key manager factory is given.
    */
-  def start(spark: SparkSession): Int = {
-    SparkConnectService.start(spark.sparkContext)
+  def start(spark: SparkSession, keyManagerFactory: Option[KeyManagerFactory]): Int = {
+    keyManagerFactory match {
+      case Some(factory) => SparkConnectService.startWithTls(spark.sparkContext, factory)
+      case None => SparkConnectService.start(spark.sparkContext)
+    }
     SparkConnectService.localPort
   }
 

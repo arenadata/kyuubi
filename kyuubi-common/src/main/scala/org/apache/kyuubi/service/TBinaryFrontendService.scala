@@ -17,11 +17,12 @@
 
 package org.apache.kyuubi.service
 
-import java.net.ServerSocket
+import java.net.{InetAddress, ServerSocket}
 import java.security.KeyStore
-import java.util.Locale
 import java.util.concurrent.{SynchronousQueue, ThreadPoolExecutor, TimeUnit}
 import javax.net.ssl.{KeyManagerFactory, SSLServerSocket}
+
+import scala.util.Try
 
 import org.apache.kyuubi.{KyuubiException, Logging}
 import org.apache.kyuubi.config.KyuubiConf
@@ -29,7 +30,7 @@ import org.apache.kyuubi.shaded.hive.service.rpc.thrift._
 import org.apache.kyuubi.shaded.thrift.protocol.TBinaryProtocol
 import org.apache.kyuubi.shaded.thrift.server.{TServer, TThreadPoolServer}
 import org.apache.kyuubi.shaded.thrift.transport.{TServerSocket, TSocket, TSSLTransportFactory}
-import org.apache.kyuubi.util.{KyuubiHadoopUtils, NamedThreadFactory}
+import org.apache.kyuubi.util.{EngineSslServerMaterial, EngineSslUtils, KyuubiHadoopUtils, NamedThreadFactory}
 
 /**
  * Apache Thrift based hive service rpc
@@ -57,6 +58,18 @@ abstract class TBinaryFrontendService(name: String)
   protected var keyStorePassword: Option[String] = None
   protected var keyStoreType: Option[String] = None
 
+  /**
+   * The key material of the TLS listener of an engine frontend, None to listen in plaintext.
+   * Only engine types that support `kyuubi.engine.ssl.enabled` override it, so the others stay
+   * plaintext whatever their configuration says. The Kyuubi server side never uses it.
+   */
+  protected def engineSslMaterial: Option[EngineSslServerMaterial] = None
+
+  @volatile private var _engineSslEnabled = false
+
+  /** Whether this engine frontend listens with TLS. */
+  def engineSslEnabled: Boolean = _engineSslEnabled
+
   // Removed OOM hook since Kyuubi #1800 to respect the hive server2 #2383
 
   override def initialize(conf: KyuubiConf): Unit = synchronized {
@@ -75,7 +88,7 @@ abstract class TBinaryFrontendService(name: String)
       val transFactory = authFactory.getTTransportFactory
       val tProcFactory = authFactory.getTProcessorFactory(this)
       val tServerSocket =
-        // only enable ssl for server side
+        // the frontend ssl settings only apply to the server side, engines use engine ssl
         if (isServer() && conf.get(FRONTEND_THRIFT_BINARY_SSL_ENABLED)) {
           keyStorePath = conf.get(FRONTEND_SSL_KEYSTORE_PATH)
           keyStorePassword = KyuubiHadoopUtils.getPassword(conf, FRONTEND_SSL_KEYSTORE_PASSWORD)
@@ -93,13 +106,24 @@ abstract class TBinaryFrontendService(name: String)
               s"${FRONTEND_SSL_KEYSTORE_PASSWORD.key} not configured for SSL connection")
           }
 
-          getServerSSLSocket(
+          TBinaryFrontendService.newSslServerSocket(
+            portNum,
+            serverAddr,
             keyStorePath.get,
             keyStorePassword.get,
             keyStoreType,
             keyStoreAlgorithm,
             disallowedSslProtocols,
+            FRONTEND_THRIFT_BINARY_SSL_DISALLOWED_PROTOCOLS.key,
             includeCipherSuites)
+        } else if (!isServer()) {
+          engineSslMaterial match {
+            case Some(material) =>
+              val sslServerSocket = EngineSslUtils.newServerSocket(material, portNum, serverAddr)
+              _engineSslEnabled = true
+              sslServerSocket
+            case None => new TServerSocket(new ServerSocket(portNum, -1, serverAddr))
+          }
         } else {
           new TServerSocket(new ServerSocket(portNum, -1, serverAddr))
         }
@@ -137,47 +161,6 @@ abstract class TBinaryFrontendService(name: String)
     super.initialize(conf)
   }
 
-  private def getServerSSLSocket(
-      keyStorePath: String,
-      keyStorePassword: String,
-      keyStoreType: Option[String],
-      keyStoreAlgorithm: Option[String],
-      disallowedSslProtocols: Set[String],
-      includeCipherSuites: Seq[String]): TServerSocket = {
-    val params =
-      if (includeCipherSuites.nonEmpty) {
-        new TSSLTransportFactory.TSSLTransportParameters("TLS", includeCipherSuites.toArray)
-      } else {
-        new TSSLTransportFactory.TSSLTransportParameters()
-      }
-    params.setKeyStore(
-      keyStorePath,
-      keyStorePassword,
-      keyStoreAlgorithm.getOrElse(KeyManagerFactory.getDefaultAlgorithm),
-      keyStoreType.getOrElse(KeyStore.getDefaultType))
-
-    val tServerSocket =
-      TSSLTransportFactory.getServerSocket(portNum, 0, serverAddr, params)
-
-    tServerSocket.getServerSocket match {
-      case sslServerSocket: SSLServerSocket =>
-        val lowerDisallowedSslProtocols = disallowedSslProtocols.map(_.toLowerCase(Locale.ROOT))
-        val enabledProtocols = sslServerSocket.getEnabledProtocols.flatMap { protocol =>
-          if (lowerDisallowedSslProtocols.contains(protocol.toLowerCase(Locale.ROOT))) {
-            debug(s"Disabling SSL Protocol: $protocol")
-            None
-          } else {
-            Some(protocol)
-          }
-        }
-        sslServerSocket.setEnabledProtocols(enabledProtocols)
-        info(s"SSL Server Socket enabled protocols: ${enabledProtocols.mkString(",")}")
-
-      case _ =>
-    }
-    tServerSocket
-  }
-
   override def run(): Unit =
     try {
       if (isServer()) {
@@ -194,5 +177,59 @@ abstract class TBinaryFrontendService(name: String)
   override protected def stopServer(): Unit = {
     server.foreach(_.stop())
     server = None
+  }
+}
+
+object TBinaryFrontendService extends Logging {
+
+  /**
+   * Create a TLS listener with Thrift, which loads the key store, then disable the disallowed
+   * protocols on it. Used by the Kyuubi server frontend and by the engine frontends.
+   *
+   * @param disallowedSslProtocolsKey the config key of the disallowed protocols, for errors
+   */
+  private[kyuubi] def newSslServerSocket(
+      port: Int,
+      bindAddr: InetAddress,
+      keyStorePath: String,
+      keyStorePassword: String,
+      keyStoreType: Option[String],
+      keyStoreAlgorithm: Option[String],
+      disallowedSslProtocols: Set[String],
+      disallowedSslProtocolsKey: String,
+      includeCipherSuites: Seq[String]): TServerSocket = {
+    val params =
+      if (includeCipherSuites.nonEmpty) {
+        new TSSLTransportFactory.TSSLTransportParameters("TLS", includeCipherSuites.toArray)
+      } else {
+        new TSSLTransportFactory.TSSLTransportParameters()
+      }
+    params.setKeyStore(
+      keyStorePath,
+      keyStorePassword,
+      keyStoreAlgorithm.getOrElse(KeyManagerFactory.getDefaultAlgorithm),
+      keyStoreType.getOrElse(KeyStore.getDefaultType))
+
+    val tServerSocket =
+      TSSLTransportFactory.getServerSocket(port, 0, bindAddr, params)
+
+    tServerSocket.getServerSocket match {
+      case sslServerSocket: SSLServerSocket =>
+        try {
+          val enabledProtocols = EngineSslUtils.enabledProtocols(
+            sslServerSocket.getEnabledProtocols,
+            disallowedSslProtocols,
+            disallowedSslProtocolsKey)
+          sslServerSocket.setEnabledProtocols(enabledProtocols)
+          info(s"SSL Server Socket enabled protocols: ${enabledProtocols.mkString(",")}")
+        } catch {
+          case e: Throwable =>
+            Try(tServerSocket.close())
+            throw e
+        }
+
+      case _ =>
+    }
+    tServerSocket
   }
 }

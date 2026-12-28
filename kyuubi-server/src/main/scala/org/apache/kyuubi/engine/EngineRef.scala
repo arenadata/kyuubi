@@ -216,9 +216,9 @@ private[kyuubi] class EngineRef(
 
   private def create(
       discoveryClient: DiscoveryClient,
-      extraEngineLog: Option[OperationLog]): (String, Int) = tryWithLock(discoveryClient) {
-    // Get the engine address ahead if another process has succeeded
-    var engineRef = discoveryClient.getServerHost(engineSpace)
+      extraEngineLog: Option[OperationLog]): ServiceNodeInfo = tryWithLock(discoveryClient) {
+    // Get the engine node ahead if another process has succeeded
+    var engineRef = findEngineNode(discoveryClient)
     if (engineRef.nonEmpty) return engineRef.get
 
     conf.set(HA_NAMESPACE, engineSpace)
@@ -298,7 +298,8 @@ private[kyuubi] class EngineRef(
               s" launched $engineType engine with $redactedCmd. $killMessage",
             builder.getError)
         }
-        engineRef = discoveryClient.getEngineByRefId(engineSpace, engineRefId)
+        engineRef = discoveryClient.getServiceNodesInfo(engineSpace, silent = true)
+          .find(_.engineRefId.contains(engineRefId))
 
         // even the submit process succeeds, the application might meet failure when initializing,
         // check the engine application state from engine manager and fast fail on engine terminate
@@ -357,11 +358,21 @@ private[kyuubi] class EngineRef(
   def getOrCreate(
       discoveryClient: DiscoveryClient,
       extraEngineLog: Option[OperationLog] = None): (String, Int) = {
-    discoveryClient.getServerHost(engineSpace)
-      .getOrElse {
-        create(discoveryClient, extraEngineLog)
-      }
+    val node = getOrCreateNode(discoveryClient, extraEngineLog)
+    (node.host, node.port)
   }
+
+  /**
+   * Same as `getOrCreate`, but returns the discovery node of the engine with its attributes.
+   */
+  def getOrCreateNode(
+      discoveryClient: DiscoveryClient,
+      extraEngineLog: Option[OperationLog] = None): ServiceNodeInfo =
+    findEngineNode(discoveryClient).getOrElse(create(discoveryClient, extraEngineLog))
+
+  // refer the DiscoveryClient::getServerHost implementation
+  private def findEngineNode(discoveryClient: DiscoveryClient): Option[ServiceNodeInfo] =
+    discoveryClient.getServiceNodesInfo(engineSpace, Some(1), silent = true).headOption
 
   /**
    * Deregister the engine from engine space with the given host and port on connection failure.
